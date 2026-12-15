@@ -1,0 +1,648 @@
+import { analyzeIntent, buildIntent, truncatePrompt } from './intent.ts';
+import type { Intent, TemplateKind } from './intent.ts';
+import { selfCheck } from './selfcheck.ts';
+import { generateMock } from './mock.ts';
+import type { MockEvent } from './mock.ts';
+import { classifyChat, classifyQuestion, isTimeQuestion, timeReply } from './converse.ts';
+import {
+  normalizeFlow,
+  isDefaultOption,
+  isConfirmOption,
+  isExplicitSkip,
+  applyFlowToIntent,
+} from './refine.ts';
+import {
+  extractSpec,
+  mergeSpec,
+  applySpec,
+  looksLikeModification,
+  specLabels,
+  specSummary,
+  FEATURES,
+  ADDONS,
+} from './spec.ts';
+import { buildStorageKey } from '../templates/index.ts';
+
+export interface GenerateLlmOptions {
+  projectId: string;
+  prompt: string;
+  signal?: AbortSignal;
+  mode?: 'team' | 'engineer';
+  attachment?: import('./attachment.ts').Attachment;
+  flow?: ReturnType<typeof normalizeFlow>;
+  existing?: {
+    kind: TemplateKind;
+    index?: number;
+    title?: string;
+    scene?: string;
+    features?: string[];
+    addons?: string[];
+  };
+}
+
+const KIND_TITLE: Record<TemplateKind, string> = {
+  todo: '待办清单',
+  notes: '快速笔记',
+  kanban: '任务看板',
+  form: '报名表单',
+  dashboard: '数据概览',
+  slides: '演示文稿',
+};
+
+function analysisTitle(kind: TemplateKind): string {
+  return KIND_TITLE[kind] ?? '应用';
+}
+
+const SYSTEM_PROMPT = [
+  '你是 mini-Atoms 的应用生成引擎。根据用户需求输出一个可直接运行的单文件 HTML 应用。',
+  '硬性要求：',
+  '1. 只输出 HTML 代码本身，不要任何解释文字、不要 markdown 围栏；以 <!doctype html> 开头，以 </html> 结尾。',
+  '2. 样式全部写在 <head> 内的一个 <style> 中，交互脚本写在 </body> 前的内联 <script> 中（不要用 src 外链），禁止任何外链（无 http(s):// 的 script/link/img 引用）；系统会自动把样式与脚本拆成 styles.css / app.js 形成多文件项目。',
+  '3. 交互数据存 localStorage，key 使用用户消息里明确指定好的 key（原样使用，不要替换成别的值）；读写都用 try/catch 包裹，存储不可用时降级到内存变量，保证当次操作仍立即生效。',
+  '4. 页面末尾必须保留一行 <!--MA_GUARD--> 占位注释。',
+  '5. 布局需兼容手机窄屏（375px 无横向滚动）。',
+  '6. 禁止用 <form> 提交或页面跳转刷新：按钮一律 type="button" 并监听 click，输入框监听 Enter 键；每次增删改后立即持久化并重绘，禁止 location.reload。',
+].join('\n');
+
+// 模型常在代码前写说明、代码后写总结，甚至包 ```html 围栏：统一切出纯 HTML 正文
+class FenceStripper {
+  private raw = '';
+  private emitted = 0; // raw 下标：已输出到的位置
+  private start: number | null = null; // 正文起点的 raw 下标（确定后不再变动）
+
+  // 返回正文起点的 raw 下标；null 表示开头仍未判定（说明文字/围栏还没收全）
+  private findStart(): number | null {
+    if (this.start !== null) return this.start;
+    const r = this.raw;
+    const fenceAt = r.indexOf('```');
+    if (fenceAt === 0) {
+      const nl = r.indexOf('\n');
+      if (nl < 0) return null;
+      this.start = nl + 1;
+      return this.start;
+    }
+    const docIdx = r.search(/<!doctype\s+html/i);
+    if (docIdx >= 0 && (fenceAt < 0 || docIdx < fenceAt)) {
+      this.start = docIdx;
+      return this.start;
+    }
+    if (fenceAt > 0) {
+      const nl = r.indexOf('\n', fenceAt);
+      if (nl < 0) return null;
+      this.start = nl + 1;
+      return this.start;
+    }
+    if (/^\s*<(?:!doctype|html|head|body)/i.test(r)) {
+      this.start = 0;
+      return 0;
+    }
+    return null;
+  }
+
+  // 末尾可能是尚未完整的闭合围栏（` / `` / ```），先扣住不输出；遇到 </html> 或闭合围栏后停止输出
+  private safeEnd(): number {
+    const tail = this.raw.match(/`{1,3}$/);
+    return tail ? this.raw.length - tail[0].length : this.raw.length;
+  }
+
+  private drain(endRaw: number): string {
+    const start = this.findStart();
+    if (start === null) return '';
+    if (this.emitted < start) this.emitted = start;
+    let end = Math.max(start, endRaw);
+    const closeFence = this.raw.indexOf('```', Math.max(start, 1));
+    if (closeFence >= 0) end = Math.min(end, closeFence);
+    const closeHtml = this.raw.toLowerCase().indexOf('</html>', Math.max(start, 0));
+    if (closeHtml >= 0) end = Math.min(end, closeHtml + 7);
+    if (end <= this.emitted) return '';
+    const out = this.raw.slice(this.emitted, end);
+    this.emitted = end;
+    return out;
+  }
+
+  push(chunk: string): string {
+    this.raw += chunk;
+    return this.drain(this.safeEnd());
+  }
+
+  flush(): string {
+    return this.drain(this.safeEnd());
+  }
+}
+
+function stripFencesFinal(raw: string): string {
+  let s = raw.trim();
+  const fence = s.match(/```(?:html)?\s*\n?([\s\S]*?)```/i);
+  if (fence) s = fence[1];
+  else {
+    s = s.replace(/^```(?:html)?\s*\n?/i, '');
+    s = s.replace(/\n?```\s*$/i, '');
+  }
+  s = s.trim();
+  const start = s.search(/<!doctype\s+html/i);
+  const end = s.toLowerCase().lastIndexOf('</html>');
+  if (start >= 0) s = s.slice(start, end > start ? end + 7 : undefined);
+  else if (end >= 0) s = s.slice(0, end + 7);
+  return s.trim();
+}
+
+function abortError(): DOMException {
+  return new DOMException('aborted', 'AbortError');
+}
+
+// 非流式调用模型做“判断/改写”（澄清文案增强），失败返回 null 由规则文案兜底
+async function askModel(system: string, user: string, maxTokens = 220, timeoutMs = 12_000): Promise<string | null> {
+  const apiKey = process.env.LLM_API_KEY ?? '';
+  const baseUrl = (process.env.LLM_BASE_URL ?? '').replace(/\/+$/, '');
+  const model = process.env.LLM_MODEL || 'gpt-4o-mini';
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        max_tokens: maxTokens,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+      }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+    const text = json.choices?.[0]?.message?.content?.trim();
+    return text || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const ENRICH_SYSTEM = [
+  '你是 mini-Atoms 的需求分析师，正在多轮澄清用户想做的应用。',
+  '请用一句话（不超过 80 字）给出你的【AI 研判】：先点明你从用户当前输入里读到的真实意图，再给出下一步最该确认的点。',
+  '不要重复系统将要问的分步问题，不要输出列表、不要加引号、不要加前缀。',
+].join('\n');
+
+// 把本地决策层产出的澄清/追问事件流原样转发；若配置了模型，则为回复追加一条模型研判
+async function* relayClarify(
+  opts: GenerateLlmOptions,
+  step: (text: string) => MockEvent,
+): AsyncGenerator<MockEvent, void, unknown> {
+  const events: MockEvent[] = [];
+  for await (const ev of generateMock(opts)) events.push(ev);
+  const replyIdx = events.findIndex((e) => e.event === 'reply');
+  if (replyIdx < 0) {
+    for (const ev of events) yield ev;
+    return;
+  }
+  const replyEv = events[replyIdx];
+  if (replyEv.event === 'reply') {
+    const brief = await askModel(
+      ENRICH_SYSTEM,
+      `用户当前输入：${truncatePrompt(opts.prompt, 200)}\n系统已判定类型/状态：${replyEv.data.flow ? `${replyEv.data.flow.kind} · ${replyEv.data.flow.step}` : '对话回复'}`,
+    );
+    if (brief) {
+      yield step('正在分析你的需求…');
+      yield {
+        event: 'reply',
+        data: { ...replyEv.data, text: `思考：${brief}\n${replyEv.data.text}` },
+      };
+      for (let i = replyIdx + 1; i < events.length; i += 1) yield events[i];
+      return;
+    }
+  }
+  for (const ev of events) yield ev;
+}
+
+type StepFn = (text: string, role?: string) => MockEvent;
+
+function nowText(): string {
+  return new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'long',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date());
+}
+
+function qaSystemPrompt(): string {
+  return [
+    '你是 mini-Atoms 的 AI 助手 Alex：既能自然对话问答，也能帮用户生成可运行的小应用。',
+    `现在是 ${nowText()}（Asia/Shanghai，UTC+8）。凡涉及当前时间/日期/星期，一律以这个时间为准。`,
+    '当前用户是在咨询或聊天，不是让你生成应用：直接、准确、简明地用中文回答，不要输出 HTML，不要假设要生成应用。',
+    '如果用户的问题其实是想做应用，先用一句话回答，再引导他说清想要的应用类型和功能。',
+  ].join('\n');
+}
+
+function looksTruncated(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (t.length <= 4) return true;
+  return /(?:是|为|在|于|：|:|，|,|、|的)$/.test(t);
+}
+
+// 通用问答 / 咨询：直接调大模型并流式回传（reply_delta），失败返回 false 由调用方回落规则回复
+async function* answerWithModel(opts: GenerateLlmOptions, step: StepFn): AsyncGenerator<MockEvent, boolean, unknown> {
+  const { prompt, signal } = opts;
+  const apiKey = process.env.LLM_API_KEY ?? '';
+  const baseUrl = (process.env.LLM_BASE_URL ?? '').replace(/\/+$/, '');
+  const model = process.env.LLM_MODEL || 'gpt-4o-mini';
+  const input = truncatePrompt(prompt, 2000);
+  yield step('正在思考…', 'Alex · 工程师');
+
+  // 时间/日期类问题用本机时钟直接作答：稳定、即时，不依赖模型是否被上游截断
+  if (isTimeQuestion(input)) {
+    yield step('回答完成', 'Alex · 工程师');
+    yield { event: 'reply', data: { text: timeReply(input) } };
+    return true;
+  }
+
+  async function* streamCompletion(emitDeltas: boolean): AsyncGenerator<MockEvent, string, unknown> {
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), 45_000);
+    const onAbort = () => timeout.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const res = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model,
+          stream: true,
+          temperature: 0.6,
+          max_tokens: 900,
+          messages: [
+            { role: 'system', content: qaSystemPrompt() },
+            { role: 'user', content: input },
+          ],
+        }),
+        signal: timeout.signal,
+      });
+      if (!res.ok || !res.body) {
+        return '';
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let rest = '';
+      let full = '';
+      let seq = 0;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        rest += decoder.decode(value, { stream: true });
+        let cut = rest.indexOf('\n');
+        while (cut >= 0) {
+          const line = rest.slice(0, cut).trim();
+          rest = rest.slice(cut + 1);
+          cut = rest.indexOf('\n');
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const json = JSON.parse(payload) as { choices?: Array<{ delta?: { content?: string } }> };
+            const piece = json.choices?.[0]?.delta?.content ?? '';
+            if (!piece) continue;
+            full += piece;
+            seq += 1;
+            if (emitDeltas) yield { event: 'reply_delta', data: { seq, text: piece } };
+          } catch {
+            /* 非 JSON 心跳/注释行，忽略 */
+          }
+        }
+      }
+      return full.trim();
+    } catch (err) {
+      if (signal?.aborted) throw abortError();
+      return '';
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  try {
+    let text = yield* streamCompletion(true);
+    if (!text) return false;
+    if (looksTruncated(text)) {
+      // 上游偶发提前断流（如只回了「现在是」）：静默重试一次，取更完整的一份
+      try {
+        const retry = yield* streamCompletion(false);
+        if (retry.length > text.length) text = retry;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+      }
+    }
+    yield step('回答完成', 'Alex · 工程师');
+    yield { event: 'reply', data: { text } };
+    return true;
+  } catch (err) {
+    if (signal?.aborted) throw abortError();
+    return false;
+  }
+}
+
+// llm provider：OpenAI 兼容 /chat/completions 流式；澄清/判断与 mock 共用决策层，生成走真模型，失败回落 mock
+export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<MockEvent, void, unknown> {
+  const { projectId, prompt, signal } = opts;
+  const apiKey = process.env.LLM_API_KEY ?? '';
+  const baseUrl = (process.env.LLM_BASE_URL ?? '').replace(/\/+$/, '');
+  const model = process.env.LLM_MODEL || 'gpt-4o-mini';
+  const input = truncatePrompt(prompt);
+
+  let stepNo = 0;
+  const step: StepFn = (text, role) => ({
+    event: 'step',
+    data: { id: `l${++stepNo}`, text, ts: Date.now(), role },
+  });
+
+  // 身份/能力类问答交给大模型；纯问候/致谢/确认保留本地快速回复
+  const chatKind = classifyChat(input);
+  if (chatKind) {
+    if (chatKind === 'identity') {
+      const ok = yield* answerWithModel(opts, step);
+      if (!ok) yield* generateMock(opts);
+      return;
+    }
+    yield* generateMock(opts);
+    return;
+  }
+
+  if (input.length < 3) {
+    yield {
+      event: 'error',
+      data: { stage: 'analyze', message: '需求描述太短，请至少输入 3 个字', retryable: true },
+    };
+    return;
+  }
+
+  // 1) 澄清流程中的前两步、未命中澄清的提问 → 走共用决策层（规则抽规格 + 可选模型研判增强文案）
+  const flow = normalizeFlow(opts.flow);
+  const uniq = (a: string[], b: string[]) => Array.from(new Set([...a, ...b]));
+  const existing = opts.existing;
+  const isIteration = Boolean(existing && !opts.attachment && looksLikeModification(input));
+
+  if (!opts.attachment && !isIteration) {
+    if (!flow && classifyQuestion(input)) {
+      // 通用问答 / 咨询：直接调大模型流式回答，失败回落内置规则回复
+      const ok = yield* answerWithModel(opts, step);
+      if (!ok) yield* generateMock(opts);
+      return;
+    }
+    if (flow && flow.step !== 'plan') {
+      yield* relayClarify(opts, step);
+      return;
+    }
+    if (!flow && !isExplicitSkip(input)) {
+      // 需要先澄清：交给同一决策层判断类型与追问（带模型研判文案）
+      yield* relayClarify(opts, step);
+      return;
+    }
+  }
+
+  // 附件（CSV/Markdown 种子、图片主色）走确定性模板：保证种子注入、转义与主题色稳定可靠
+  if (opts.attachment) {
+    yield* generateMock(opts);
+    return;
+  }
+
+  // 2) 确定本轮要生成的需求规格：澄清确认 / 迭代修改 / 显式跳过 / 附件
+  let intent: Intent | null = null;
+  if (flow && flow.step === 'plan') {
+    const extra = isDefaultOption(input) || isConfirmOption(input) ? '' : truncatePrompt(input, 60);
+    const parsed = extractSpec(flow.kind, [flow.scene ?? '', flow.feature ?? '', extra].join(' '));
+    const features = uniq(flow.features ?? [], parsed.features);
+    const addons = uniq(flow.addons ?? [], parsed.addons);
+    intent = applyFlowToIntent(
+      flow.kind,
+      flow.scene,
+      flow.feature,
+      [flow.scene ?? '', flow.feature ?? '', extra].filter(Boolean).join(' ') || input,
+      extra,
+      { features, addons },
+    );
+    const active = specLabels(flow.kind, [...features, ...addons]);
+    yield step(
+      `需求澄清（3/3）：方案确认 → 场景「${flow.scene ?? '默认'}」+ 功能「${flow.feature ?? '模板默认'}」${extra ? ` + 增强「${extra}」` : ''}` +
+        `${active.length ? `；将实现：${active.join('、')}` : ''}，进入编码`,
+      'Emma · 产品经理',
+    );
+  } else if (isIteration && existing) {
+    const parsed = extractSpec(existing.kind, input);
+    const addF = parsed.features.filter((id) => !(existing.features ?? []).includes(id));
+    const addA = parsed.addons.filter((id) => !(existing.addons ?? []).includes(id));
+    if (!addF.length && !addA.length) {
+      // 没识别到可新增能力 → 让 mock 给出针对性选项，不消耗生成调用
+      const events: MockEvent[] = [];
+      for await (const ev of generateMock(opts)) events.push(ev);
+      for (const ev of events) yield ev;
+      return;
+    }
+    const merged = mergeSpec(
+      { scene: existing.scene, features: existing.features ?? [], addons: existing.addons ?? [] },
+      parsed,
+    );
+    const base = buildIntent(existing.kind, input);
+    const added = specLabels(existing.kind, [...addF, ...addA]);
+    intent = {
+      ...base,
+      title: existing.title || base.title,
+      ...(merged.scene ? { scene: merged.scene } : {}),
+      ...(merged.features.length ? { features: merged.features } : {}),
+      ...(merged.addons.length ? { addons: merged.addons } : {}),
+    };
+    yield step(
+      `理解修改反馈「${truncatePrompt(input, 40)}」→ 基于 v${existing.index ?? 1} 增量新增：${added.join('、')}，其余功能保留`,
+    );
+  } else {
+    const base = analyzeIntent(input);
+    intent = applySpec(base, extractSpec(base.kind, input));
+  }
+
+  const storageKey = buildStorageKey(projectId, intent.kind);
+  const activeLabels = specLabels(intent.kind, [
+    ...(intent.features ?? []),
+    ...(intent.addons ?? []),
+  ]);
+  const specBlock = [
+    `应用类型：${intent.kind}（${analysisTitle(intent.kind)}）`,
+    `标题：${intent.title}`,
+    intent.scene ? `使用场景：${intent.scene}` : '',
+    activeLabels.length ? `必须真实实现的功能/增强（不是写进文案，而是可交互）：${activeLabels.join('、')}` : '',
+    `主题色：${intent.theme}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const userPrompt = `用户需求：${input}\n${specBlock}\nlocalStorage key 请使用：${storageKey}`;
+
+  yield step('开始理解需求', 'Mike · Team Leader');
+  yield step(
+    `已理解需求：这是一个「${analysisTitle(intent.kind)}」应用${activeLabels.length ? `，将实现：${activeLabels.join('、')}` : ''}`,
+    'Emma · 产品经理',
+  );
+  yield step(
+    `确定方案：单文件网页应用（主题 ${intent.theme}），数据保存在浏览器本地，刷新不丢失`,
+    'Bob · 架构师',
+  );
+  yield step('开始编写应用代码（流式输出）', 'Alex · 工程师');
+
+  // 组合外部 abort 与空闲超时：连接/首包或任意两次数据间隔超过 45s 才中断，避免长代码生成被总时长误杀
+  const timeout = new AbortController();
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  const armIdle = (ms = 45_000) => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => timeout.abort(), ms);
+  };
+  armIdle();
+  const onAbort = () => timeout.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  const fallback = async function* (_reason: string): AsyncGenerator<MockEvent, void, unknown> {
+    yield step('已切换为内置生成方式，继续完成应用');
+    yield* generateMock(opts);
+  };
+
+  try {
+    let res: Response;
+    try {
+      res = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          stream: true,
+          messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+        signal: timeout.signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) throw abortError();
+      yield* fallback(`请求失败：${(err as Error).message}`);
+      return;
+    }
+
+    if (!res.ok || !res.body) {
+      const detail = await res.text().catch(() => '');
+      yield* fallback(`HTTP ${res.status} ${detail.slice(0, 80)}`.trim());
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    const stripper = new FenceStripper();
+    let raw = '';
+    let rest = '';
+    let seq = 0;
+    let emitted = 0;
+
+    for (;;) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw abortError();
+      }
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch (err) {
+        if (signal?.aborted) throw abortError();
+        yield* fallback(`流式读取中断：${(err as Error).message || 'timeout'}`);
+        return;
+      }
+      const { value, done } = chunk;
+      if (done) break;
+      armIdle();
+      rest += decoder.decode(value, { stream: true });
+
+      let cut = rest.indexOf('\n');
+      while (cut >= 0) {
+        const line = rest.slice(0, cut).trim();
+        rest = rest.slice(cut + 1);
+        cut = rest.indexOf('\n');
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try {
+          const json = JSON.parse(payload) as {
+            choices?: Array<{ delta?: { content?: string } }>;
+          };
+          const content = json.choices?.[0]?.delta?.content ?? '';
+          if (!content) continue;
+          raw += content;
+          const out = stripper.push(content);
+          if (out) {
+            seq += 1;
+            emitted += out.length;
+            yield { event: 'delta', data: { seq, text: out, total: Math.max(seq, Math.ceil(emitted / 80)) } };
+          }
+        } catch {
+          /* 非 JSON 心跳/注释行，忽略 */
+        }
+      }
+    }
+
+    const tail = stripper.flush();
+    if (tail) {
+      seq += 1;
+      emitted += tail.length;
+      yield { event: 'delta', data: { seq, text: tail, total: seq } };
+    }
+
+    const html = stripFencesFinal(raw);
+    if (html.length < 200) {
+      yield* fallback('模型返回内容过短');
+      return;
+    }
+
+    const check = selfCheck(html);
+    if (!check.ok) {
+      yield step('正在改用更稳妥的方式完成应用');
+      yield* generateMock(opts);
+      return;
+    }
+
+    yield step('自检通过', 'QA · 自检');
+    yield step('应用已生成完成：可预览、发布只读页、导出单文件 HTML，或切换历史版本', 'Mike · Team Leader');
+    yield {
+      event: 'done',
+      data: {
+        code: html,
+        kind: intent.kind,
+        title: intent.scene || intent.title !== analysisTitle(intent.kind) ? intent.title : `AI 生成 · ${analysisTitle(intent.kind)}`,
+        chars: html.length,
+        selfCheck: check,
+        ...(intent.scene || intent.features?.length || intent.addons?.length
+          ? {
+              meta: {
+                ...(intent.scene ? { scene: intent.scene } : {}),
+                ...(intent.features?.length ? { features: intent.features } : {}),
+                ...(intent.addons?.length ? { addons: intent.addons } : {}),
+              },
+            }
+          : {}),
+      },
+    };
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
