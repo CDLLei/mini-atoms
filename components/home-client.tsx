@@ -73,6 +73,9 @@ export default function HomeClient({ recent, templates, storageError }: Props) {
             让灵感变成能用的作品
           </span>
           <nav className="ml-auto flex items-center gap-4 text-sm">
+            <Link className="text-slate-600 hover:text-brand-600" href="/guide">
+              使用说明
+            </Link>
             <Link className="text-slate-600 hover:text-brand-600" href="/library">
               作品库
             </Link>

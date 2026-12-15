@@ -36,6 +36,9 @@ export default function LibraryClient({ initialProjects }: Props) {
             mini-Atoms
           </Link>
           <span className="text-sm text-slate-400">/ 作品库</span>
+          <Link className="text-sm text-slate-600 hover:text-brand-600" href="/guide">
+            使用说明
+          </Link>
           <Link className="ml-auto rounded-lg bg-brand-600 px-3 py-1.5 text-sm text-white hover:bg-brand-700" href="/">
             新建应用
           </Link>

@@ -678,6 +678,14 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
         </span>
         {notice && <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700">{notice}</span>}
         <div className="ml-auto flex flex-wrap items-center gap-2">
+          <Link
+            className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-50"
+            href="/guide"
+            rel="noreferrer"
+            target="_blank"
+          >
+            使用说明
+          </Link>
           <select
             className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700"
             disabled={running || versions.length === 0}
