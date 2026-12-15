@@ -276,6 +276,10 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
 
   const initialPrompt = messages.find((m) => m.role === 'user')?.content ?? project.title;
   const lastPromptRef = useRef(initialPrompt);
+  /** 最近一次请求的快照（prompt + 流程状态 + 附件），重试时原样重发以继续失败的那次生成 */
+  const attemptRef = useRef<{ prompt: string; flow: FlowState | null; attachment: AttachmentDraft | null } | null>(
+    null,
+  );
 
   /** 更新澄清状态并落浏览器本地，刷新/重开页面后可接着上一轮继续 */
   function persistFlow(next: FlowState | null, choices?: string[]) {
@@ -399,12 +403,32 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
     }
   }
 
-  async function start(text: string) {
-    const p = text.trim();
+  async function start(text: string, fromRetry = false) {
     if (runningRef.current) return;
+    const snap = fromRetry ? attemptRef.current : null;
+    const p = (snap?.prompt ?? text).trim();
     if (!p) {
       setError('请输入消息或需求');
       return;
+    }
+    const flowForReq = snap ? snap.flow : flowRef.current;
+    const attachForReq = snap ? snap.attachment : attachment;
+    if (snap) {
+      flowRef.current = snap.flow;
+      try {
+        const key = `ma:flow:${project.id}`;
+        if (snap.flow) localStorage.setItem(key, JSON.stringify({ ...snap.flow, choices: [] }));
+        else localStorage.removeItem(key);
+      } catch {
+        /* 存储不可用时仅用内存态 */
+      }
+      setAttachment(snap.attachment);
+    } else {
+      attemptRef.current = {
+        prompt: p,
+        flow: flowRef.current ? (JSON.parse(JSON.stringify(flowRef.current)) as FlowState) : null,
+        attachment: attachment ? { ...attachment } : null,
+      };
     }
     setRestoredChoices([]);
     lastPromptRef.current = p;
@@ -428,15 +452,15 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
 
     try {
       const payload: Record<string, unknown> = { projectId: project.id, prompt: p, mode };
-      if (flowRef.current) payload.flow = flowRef.current;
-      if (attachment) {
+      if (flowForReq) payload.flow = flowForReq;
+      if (attachForReq) {
         payload.attachment = {
-          name: attachment.name,
-          kind: attachment.kind,
-          chars: attachment.chars,
-          seed: attachment.seed,
-          color: attachment.color,
-          summary: attachment.summary,
+          name: attachForReq.name,
+          kind: attachForReq.kind,
+          chars: attachForReq.chars,
+          seed: attachForReq.seed,
+          color: attachForReq.color,
+          summary: attachForReq.summary,
         };
       }
       const res = await fetch('/api/generate', {
@@ -550,7 +574,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
 
   function retry() {
     setError(null);
-    void start(lastPromptRef.current);
+    void start(lastPromptRef.current, true);
   }
 
   async function selectVersion(versionId: string) {

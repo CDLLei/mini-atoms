@@ -63,6 +63,15 @@ export async function POST(request: Request) {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       let closed = false;
+      // 心跳注释帧：长时间生成/隧道代理下保持连接活跃，避免被中间层按空闲超时切断
+      const ping = setInterval(() => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(': ping\n\n'));
+        } catch {
+          closed = true;
+        }
+      }, 10_000);
       const send = (event: 'step' | 'delta' | 'done' | 'error' | 'reply' | 'reply_delta', data: unknown) => {
         if (closed) return;
         try {
@@ -141,6 +150,7 @@ export async function POST(request: Request) {
           send('error', { stage: 'generate', message: e.message || '生成失败', retryable: true });
         }
       } finally {
+        clearInterval(ping);
         closed = true;
         try {
           controller.close();
