@@ -251,6 +251,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
   const [device, setDevice] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   /** 右栏视图：生成中自动切到源码看实时写入，完成后自动切回预览 */
   const [rightTab, setRightTab] = useState<'preview' | 'code' | 'files'>('preview');
+  const [mobilePane, setMobilePane] = useState<'chat' | 'preview'>('chat');
   const [activeFile, setActiveFile] = useState('index.html');
   const [attachment, setAttachment] = useState<AttachmentDraft | null>(null);
   const [attachError, setAttachError] = useState('');
@@ -456,6 +457,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
               setPreview(d.code);
             }
             setRightTab('preview');
+            if (window.matchMedia('(max-width: 767px)').matches) setMobilePane('preview');
             if (d.versionId) setCurrentVersionId(d.versionId);
             pushLog(`生成完成：v${d.index ?? '?'}${d.ok === false ? '（自检告警）' : ''}`, 'info');
           } else if (frame.event === 'reply_delta') {
@@ -466,6 +468,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
             completed = true;
             flowRef.current = d.flow ?? null;
             const choices = Array.isArray(d.choices) ? d.choices : undefined;
+            if (choices?.length && window.matchMedia('(max-width: 767px)').matches) setMobilePane('chat');
             const streamId = streamReplyIdRef.current;
             streamReplyIdRef.current = null;
             setStreamingReply(0);
@@ -667,7 +670,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
           ←
         </Link>
         <input
-          className="w-40 rounded-md border border-transparent px-2 py-1 text-sm font-semibold text-slate-900 outline-none hover:border-slate-200 focus:border-brand-300 sm:w-64"
+          className="w-28 rounded-md border border-transparent px-2 py-1 text-sm font-semibold text-slate-900 outline-none hover:border-slate-200 focus:border-brand-300 sm:w-64"
           maxLength={40}
           onBlur={() => void saveTitle()}
           onChange={(e) => setTitle(e.target.value)}
@@ -677,7 +680,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
           {currentVersion ? `当前 v${currentVersion.index}` : '尚无版本'}
         </span>
         {notice && <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700">{notice}</span>}
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+        <div className="ml-auto flex max-w-full items-center gap-2 overflow-x-auto pb-0.5 [&>*]:shrink-0 md:flex-wrap md:overflow-visible md:pb-0">
           <Link
             className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-50"
             href="/guide"
@@ -734,8 +737,36 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
         </div>
       </header>
 
+      <div className="flex items-center gap-1 border-b border-slate-200 bg-white px-3 py-1.5 md:hidden">
+        {(
+          [
+            ['chat', '对话'],
+            ['preview', '预览'],
+          ] as const
+        ).map(([k, label]) => (
+          <button
+            className={
+              mobilePane === k
+                ? 'rounded-full bg-brand-600 px-3 py-1 text-xs text-white'
+                : 'rounded-full border border-slate-200 bg-white px-3 py-1 text-xs text-slate-600'
+            }
+            key={k}
+            onClick={() => setMobilePane(k)}
+            type="button"
+          >
+            {label}
+            {k === 'preview' && currentVersion ? ` · v${currentVersion.index}` : ''}
+          </button>
+        ))}
+        {running && <span className="ml-auto text-[11px] text-brand-600">生成中…</span>}
+      </div>
+
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <section className="flex min-h-0 flex-1 flex-col border-b border-slate-200 bg-white md:w-[400px] md:max-w-[440px] md:border-b-0 md:border-r">
+        <section
+          className={`${
+            mobilePane === 'chat' ? 'flex' : 'hidden'
+          } min-h-0 flex-1 flex-col border-b border-slate-200 bg-white md:flex md:w-[400px] md:max-w-[440px] md:border-b-0 md:border-r`}
+        >
           {logs.length > 0 && (
             <div className="flex items-center gap-2 border-b border-slate-100 px-4 py-1.5 text-[11px] text-slate-400">
               <span className="font-medium text-slate-600">处理记录</span>
@@ -948,7 +979,11 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
           </form>
         </section>
 
-        <section className="flex min-h-0 flex-1 flex-col bg-slate-200 p-3">
+        <section
+          className={`${
+            mobilePane === 'preview' ? 'flex' : 'hidden'
+          } min-h-0 flex-1 flex-col bg-slate-200 p-3 md:flex`}
+        >
           <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-slate-500">
             <div className="flex items-center gap-1 rounded border border-slate-300 bg-white p-0.5">
               {(
