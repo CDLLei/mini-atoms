@@ -3,14 +3,26 @@ import type { Intent, TemplateKind } from './intent.ts';
 import { selfCheck } from './selfcheck.ts';
 import { generateMock } from './mock.ts';
 import type { MockEvent } from './mock.ts';
-import { classifyChat, classifyQuestion, isTimeQuestion, timeReply } from './converse.ts';
+import { classifyChat, classifyQuestion, isBroadRequest, qaReply, isTimeQuestion, timeReply } from './converse.ts';
 import {
   normalizeFlow,
+  refineSceneQuestion,
   isDefaultOption,
   isConfirmOption,
   isExplicitSkip,
   applyFlowToIntent,
 } from './refine.ts';
+import {
+  analyzeRequest,
+  customClarifyReply,
+  customFeatureQuestion,
+  customPlanQuestion,
+  customPlanBrief,
+  customProceedFromDefaultScene,
+  customProceedFromDefaultFeature,
+  customSpecBlock,
+} from './custom.ts';
+import type { CustomBrief } from './custom.ts';
 import {
   extractSpec,
   mergeSpec,
@@ -68,12 +80,21 @@ function looksLikeFreeBuild(raw: string): boolean {
   return FREE_BUILD_WORDS.some((w) => t.includes(w));
 }
 
+// 只有「帮我做个网站」这类没给任何具体方向的泛请求才先给方向菜单；带具体功能/对象的请求交给 AI 分析
+const VAGUE_BROAD_RE =
+  /^(?:请|帮我|帮忙|给我)?(?:做|生成|创建|搭建|制作|写|来|搞|弄)?(?:一?[个份款])?(?:网页|网站|页面|应用|app|项目|工具|程序|系统|平台|作品|产品)$/i;
+
+function isVagueBroad(raw: string): boolean {
+  const t = raw.trim().replace(/[\s。.!！?？,，、~～]/g, '').toLowerCase();
+  return isBroadRequest(t) && VAGUE_BROAD_RE.test(t);
+}
+
 function freeTitle(raw: string): string {
   const cleaned = truncatePrompt(raw, 120)
     .replace(/^(?:请|帮我|帮忙|麻烦)?\s*(?:使用|用)?\s*(?:react|html|js|vue)?\s*(?:直接生成|生成|做|开发|实现|写|创建|来个|整一个|弄一个)\s*(?:一个|款|个)?/i, '')
     .replace(/^[，。,.：:\s]+/, '')
     .trim();
-  const sentence = cleaned.split(/[。！？!?\n]/)[0].trim() || cleaned;
+  const sentence = cleaned.split(/[。！？!?，,\n]/)[0].trim() || cleaned;
   const title = truncatePrompt(sentence || raw, 20);
   return title || '自由创作';
 }
@@ -175,13 +196,21 @@ function abortError(): DOMException {
   return new DOMException('aborted', 'AbortError');
 }
 
-// 非流式调用模型做“判断/改写”（澄清文案增强），失败返回 null 由规则文案兜底
-async function askModel(system: string, user: string, maxTokens = 220, timeoutMs = 12_000): Promise<string | null> {
+// 非流式调用模型做“判断/改写”（需求分析、澄清文案增强），失败返回 null 由规则文案兜底
+async function askModel(
+  system: string,
+  user: string,
+  maxTokens = 220,
+  timeoutMs = 12_000,
+  signal?: AbortSignal,
+): Promise<string | null> {
   const apiKey = process.env.LLM_API_KEY ?? '';
   const baseUrl = (process.env.LLM_BASE_URL ?? '').replace(/\/+$/, '');
   const model = process.env.LLM_MODEL || 'gpt-4o-mini';
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
@@ -202,9 +231,11 @@ async function askModel(system: string, user: string, maxTokens = 220, timeoutMs
     const text = json.choices?.[0]?.message?.content?.trim();
     return text || null;
   } catch {
+    if (signal?.aborted) throw abortError();
     return null;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -415,31 +446,114 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     return;
   }
 
-  // 1) 澄清流程中的前两步、未命中澄清的提问 → 走共用决策层（规则抽规格 + 可选模型研判增强文案）
+  // 1) 路由：问答 / 澄清流程 / AI 需求分析（判断类型 + 基于实际输入发散澄清选项）
   const flow = normalizeFlow(opts.flow);
   const uniq = (a: string[], b: string[]) => Array.from(new Set([...a, ...b]));
   const existing = opts.existing;
   const isIteration = Boolean(existing && !opts.attachment && looksLikeModification(input));
   const customExisting = isIteration && existing?.kind === 'custom';
-  // 自由创作：未命中 6 类模板且明确要做交互式应用/游戏/工具，或对自由创作版本继续修改
-  const freeform =
-    customExisting ||
-    (!opts.attachment && !existing && !flow && !analyzeIntent(input).matched && looksLikeFreeBuild(input));
+  const ruleBase = analyzeIntent(input);
+  const ruleMatched = ruleBase.matched;
+  // 游戏/工具类关键词优先于模板关键词（如「分数统计」不应误判为数据概览）
+  const freeBuild = looksLikeFreeBuild(input);
+  let customBrief: CustomBrief | null = null;
+  let intent: Intent | null = null;
+
+  // 1.1) 自由创作澄清流程的后续步骤：场景 → 功能 → 方案确认
+  if (!opts.attachment && !isIteration && flow && flow.kind === 'custom') {
+    if (flow.step === 'scene') {
+      if (isDefaultOption(input)) {
+        const r = customProceedFromDefaultScene(flow);
+        customBrief = r.brief;
+        yield step(r.stepText, 'Emma · 产品经理');
+      } else {
+        const scene = truncatePrompt(input, 60);
+        const r = customFeatureQuestion(flow, scene);
+        yield step(`需求澄清（1/3）：已确认场景「${scene}」→ ${r.step}`, 'Emma · 产品经理');
+        yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
+        return;
+      }
+    } else if (flow.step === 'features') {
+      if (isDefaultOption(input)) {
+        const r = customProceedFromDefaultFeature(flow);
+        customBrief = r.brief;
+        yield step(r.stepText, 'Emma · 产品经理');
+      } else {
+        const feature = truncatePrompt(input, 60);
+        const r = customPlanQuestion(flow, feature);
+        yield step(`需求澄清（2/3）：已确认重点功能「${feature}」→ ${r.step}`, 'Emma · 产品经理');
+        yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
+        return;
+      }
+    } else {
+      const r = customPlanBrief(flow, input);
+      customBrief = r.brief;
+      yield step(r.stepText, 'Emma · 产品经理');
+    }
+  }
 
   if (!opts.attachment && !isIteration) {
-    if (!freeform && !flow && classifyQuestion(input)) {
+    if (!flow && classifyQuestion(input)) {
       // 通用问答 / 咨询：直接调大模型流式回答，失败回落内置规则回复
       const ok = yield* answerWithModel(opts, step);
       if (!ok) yield* generateMock(opts as Parameters<typeof generateMock>[0]);
       return;
     }
-    if (flow && flow.step !== 'plan') {
+    if (flow && flow.kind !== 'custom' && flow.step !== 'plan') {
       yield* relayClarify(opts, step);
       return;
     }
-    if (!freeform && !flow && !isExplicitSkip(input)) {
-      // 需要先澄清：交给同一决策层判断类型与追问（带模型研判文案）
-      yield* relayClarify(opts, step);
+    if (!flow && !customExisting && !isExplicitSkip(input)) {
+      // 泛泛的「帮我做个网站」：先给方向选项；其余交给 AI 按实际输入判断类型并发散澄清
+      if (!ruleMatched && !freeBuild && isVagueBroad(input)) {
+        yield* relayClarify(opts, step);
+        return;
+      }
+      yield step('AI 正在分析需求类型与关键信息…', 'Emma · 产品经理');
+      const analysis = await analyzeRequest(
+        input,
+        { ruleKind: ruleBase.kind, ruleMatched, freeBuild },
+        askModel,
+        signal,
+      );
+      if (signal?.aborted) throw abortError();
+      if (!analysis) {
+        // 模型不可用：命中模板沿用规则分类；游戏/工具类走自由创作澄清；其余回退原决策层
+        if (ruleMatched && !freeBuild) {
+          const q = refineSceneQuestion(ruleBase.kind, input);
+          yield step(`AI 判断（规则回退）：按「${analysisTitle(ruleBase.kind)}」模板确认需求`, 'Emma · 产品经理');
+          yield { event: 'reply', data: { text: q.text, choices: q.choices, flow: q.flow } };
+          return;
+        }
+        if (freeBuild) {
+          const r = customClarifyReply({ kind: 'custom' }, input, freeTitle(input));
+          yield step(r.stepText, 'Emma · 产品经理');
+          yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
+          return;
+        }
+        yield* relayClarify(opts, step);
+        return;
+      }
+      if (analysis.kind === 'none') {
+        yield step('AI 判断：这是内容/知识类请求，不属于要做可交互应用 → 直接回答，不生成应用', 'Emma · 产品经理');
+        yield { event: 'reply', data: { text: qaReply(input).text } };
+        return;
+      }
+      if (analysis.kind === 'custom' || freeBuild) {
+        // 非固定模板需求：不套默认模板，按实际输入发散澄清选项后由模型从零创作
+        const title = analysis.title?.trim() || freeTitle(input);
+        const r = customClarifyReply({ ...analysis, kind: 'custom' }, input, title);
+        yield step(r.stepText, 'Emma · 产品经理');
+        yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
+        return;
+      }
+      // 命中固定模板：沿用 3 步澄清（场景 → 功能 → 方案确认）
+      const q = refineSceneQuestion(analysis.kind as TemplateKind, input);
+      yield step(
+        `AI 判断：${analysis.understanding || `「${truncatePrompt(input, 20)}」契合「${analysisTitle(analysis.kind)}」模板`} → 进入 3 步需求确认`,
+        'Emma · 产品经理',
+      );
+      yield { event: 'reply', data: { text: q.text, choices: q.choices, flow: q.flow } };
       return;
     }
   }
@@ -450,9 +564,8 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     return;
   }
 
-  // 2) 确定本轮要生成的需求规格：澄清确认 / 迭代修改 / 显式跳过 / 附件
-  let intent: Intent | null = null;
-  if (flow && flow.step === 'plan') {
+  // 2) 确定本轮要生成的需求规格：澄清确认 / 迭代修改 / 显式跳过
+  if (flow && flow.kind !== 'custom' && flow.step === 'plan') {
     const extra = isDefaultOption(input) || isConfirmOption(input) ? '' : truncatePrompt(input, 60);
     const parsed = extractSpec(flow.kind, [flow.scene ?? '', flow.feature ?? '', extra].join(' '));
     const features = uniq(flow.features ?? [], parsed.features);
@@ -471,10 +584,15 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         `${active.length ? `；将实现：${active.join('、')}` : ''}，进入编码`,
       'Emma · 产品经理',
     );
-  } else if (isIteration && existing && existing.kind === 'custom') {
-    intent = { ...analyzeIntent(input), title: existing.title || freeTitle(input), matched: false };
+  } else if (customExisting && existing) {
+    customBrief = {
+      title: existing.title || freeTitle(input),
+      brief: input,
+      addons: [],
+      autoFill: [],
+    };
     yield step(
-      `理解修改反馈「${truncatePrompt(input, 40)}」→ 基于 v${existing.index ?? 1} 的代码直接修改，其余功能保留`,
+      `理解修改反馈「${truncatePrompt(input, 40)}」→ 基于 v${existing.index ?? 1} 的自由创作代码直接修改，其余功能保留`,
       'Alex · 工程师',
     );
   } else if (isIteration && existing) {
@@ -505,36 +623,46 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     yield step(
       `理解修改反馈「${truncatePrompt(input, 40)}」→ 基于 v${existing.index ?? 1} 增量新增：${added.join('、')}，其余功能保留`,
     );
-  } else if (freeform) {
-    intent = { ...analyzeIntent(input), title: freeTitle(input), matched: false };
-    yield step(`未匹配固定模板 → 交给模型自由创作「${intent.title}」`, 'Emma · 产品经理');
+  } else if (customBrief) {
+    // 已由自由创作澄清流程汇总（含选择「直接按默认生成」）
+  } else if (!flow && isExplicitSkip(input)) {
+    if (ruleMatched && !freeBuild) {
+      const base = analyzeIntent(input);
+      intent = applySpec(base, extractSpec(base.kind, input));
+      yield step(
+        `检测到「直接生成」指令 → 跳过澄清，按「${analysisTitle(intent.kind)}」模板直接编码`,
+        'Emma · 产品经理',
+      );
+    } else {
+      customBrief = { title: freeTitle(input), brief: input, addons: [], autoFill: [] };
+      yield step(`检测到「直接生成」指令 → 未匹配固定模板，交给模型自由创作「${customBrief.title}」`, 'Emma · 产品经理');
+    }
   } else {
     const base = analyzeIntent(input);
     intent = applySpec(base, extractSpec(base.kind, input));
   }
 
-  const outKind = freeform ? 'custom' : intent.kind;
+  const freeform = Boolean(customBrief);
+  const specIntent = intent as Intent;
+  const outTitle = freeform && customBrief ? customBrief.title : specIntent.title;
+  const outKind: TemplateKind | 'custom' = freeform ? 'custom' : specIntent.kind;
   const storageKey = buildStorageKey(projectId, outKind);
   const activeLabels = freeform
     ? []
-    : specLabels(intent.kind, [...(intent.features ?? []), ...(intent.addons ?? [])]);
-  const specBlock = freeform
-    ? [
-        '应用类型：自由创作（不限制固定模板，按用户需求从零设计并实现，不要套用待办/表单/看板等模板）',
-        `标题：${intent.title}`,
-        existing?.kind === 'custom' && existing.code
-          ? `这是上一版代码，请在保留其功能可用的基础上按用户本次要求修改，输出修改后的完整单文件 HTML（不要省略原有内容）：\n${existing.code.slice(0, 18000)}`
-          : '创作要求：小游戏/互动应用要有完整玩法循环、清晰规则说明、操作与得分/重置反馈；小工具要即开即用、反馈清晰；界面要有设计感与创意，让人眼前一亮。',
-        '主题色：自由发挥（保持协调、美观）',
-      ]
-        .filter(Boolean)
-        .join('\n')
+    : specLabels(specIntent.kind, [...(specIntent.features ?? []), ...(specIntent.addons ?? [])]);
+  const specBlock = freeform && customBrief
+    ? customSpecBlock(
+        customBrief,
+        existing?.kind === 'custom' && existing.code ? existing.code.slice(0, 18000) : undefined,
+      )
     : [
-        `应用类型：${intent.kind}（${analysisTitle(intent.kind)}）`,
-        `标题：${intent.title}`,
-        intent.scene ? `使用场景：${intent.scene}` : '',
-        activeLabels.length ? `必须真实实现的功能/增强（不是写进文案，而是可交互）：${activeLabels.join('、')}` : '',
-        `主题色：${intent.theme}`,
+        `应用类型：${specIntent.kind}（${analysisTitle(specIntent.kind)}）`,
+        `标题：${specIntent.title}`,
+        specIntent.scene ? `使用场景：${specIntent.scene}` : '',
+        activeLabels.length
+          ? `必须真实实现的功能/增强（不是写进文案，而是可交互）：${activeLabels.join('、')}`
+          : '',
+        `主题色：${specIntent.theme}`,
       ]
         .filter(Boolean)
         .join('\n');
@@ -543,12 +671,12 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   yield step('开始理解需求', 'Mike · Team Leader');
   yield step(
     freeform
-      ? `已理解需求：自由创作「${intent.title}」，按你的描述由模型从零设计玩法与界面`
-      : `已理解需求：这是一个「${analysisTitle(intent.kind)}」应用${activeLabels.length ? `，将实现：${activeLabels.join('、')}` : ''}`,
+      ? `已理解需求：自由创作「${outTitle}」，按你的描述由模型从零设计玩法与界面`
+      : `已理解需求：这是一个「${analysisTitle(specIntent.kind)}」应用${activeLabels.length ? `，将实现：${activeLabels.join('、')}` : ''}`,
     'Emma · 产品经理',
   );
   yield step(
-    `确定方案：单文件网页应用（${freeform ? '主题自由发挥' : `主题 ${intent.theme}`}），数据保存在浏览器本地，刷新不丢失`,
+    `确定方案：单文件网页应用（${freeform ? '主题自由发挥' : `主题 ${specIntent.theme}`}），数据保存在浏览器本地，刷新不丢失`,
     'Bob · 架构师',
   );
   yield step('开始编写应用代码（流式输出）', 'Alex · 工程师');
@@ -695,20 +823,20 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         code: html,
         kind: outKind,
         title: freeform
-          ? intent.title
-          : intent.scene || intent.title !== analysisTitle(intent.kind)
-            ? intent.title
-            : `AI 生成 · ${analysisTitle(intent.kind)}`,
+          ? outTitle
+          : specIntent.scene || specIntent.title !== analysisTitle(specIntent.kind)
+            ? specIntent.title
+            : `AI 生成 · ${analysisTitle(specIntent.kind)}`,
         chars: html.length,
         selfCheck: check,
         ...(freeform
           ? {}
-          : intent.scene || intent.features?.length || intent.addons?.length
+          : specIntent.scene || specIntent.features?.length || specIntent.addons?.length
             ? {
                 meta: {
-                  ...(intent.scene ? { scene: intent.scene } : {}),
-                  ...(intent.features?.length ? { features: intent.features } : {}),
-                  ...(intent.addons?.length ? { addons: intent.addons } : {}),
+                  ...(specIntent.scene ? { scene: specIntent.scene } : {}),
+                  ...(specIntent.features?.length ? { features: specIntent.features } : {}),
+                  ...(specIntent.addons?.length ? { addons: specIntent.addons } : {}),
                 },
               }
             : {}),

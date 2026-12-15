@@ -9,15 +9,27 @@ export const DEFAULT_OPTION = '直接按默认生成';
 /** 方案确认步骤的“开始生成”选项 */
 export const CONFIRM_OPTION = '确认需求，开始生成';
 
+export type FlowKind = TemplateKind | 'custom';
+
 export interface FlowState {
-  kind: TemplateKind;
+  kind: FlowKind;
   step: 'scene' | 'features' | 'plan';
   scene?: string;
   feature?: string;
-  /** 已确认的功能要素 id（spec.ts），可多选 */
+  /** 已确认的功能要素 id（模板）/ 已选标签（自由创作），可多选 */
   features?: string[];
-  /** 已确认的增强项 id（spec.ts），可多选 */
+  /** 已确认的增强项 id（模板）/ 已确认增强（自由创作），可多选 */
   addons?: string[];
+  /** ---- 以下为自由创作（kind='custom'）随 flow 往返的 AI 分析结果 ---- */
+  title?: string;
+  brief?: string;
+  understanding?: string;
+  sceneQ?: string;
+  scenes?: string[];
+  featureQ?: string;
+  featureOptions?: string[];
+  addonOptions?: string[];
+  autoFill?: string[];
 }
 
 export interface RefineSpec {
@@ -104,19 +116,61 @@ export const REFINE: Record<TemplateKind, RefineSpec> = {
   },
 };
 
+function cleanLabels(raw: unknown, maxItems: number, maxLen: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const s = truncatePrompt(item, maxLen);
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 /** 服务端白名单校验 flow，非法字段丢弃、超长截断 */
 export function normalizeFlow(raw: unknown): FlowState | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const o = raw as Record<string, unknown>;
-  if (typeof o.kind !== 'string' || !KINDS.includes(o.kind as TemplateKind)) return undefined;
+  const isCustom = o.kind === 'custom';
+  if (typeof o.kind !== 'string' || (!isCustom && !KINDS.includes(o.kind as TemplateKind))) return undefined;
   const step = o.step === 'scene' || o.step === 'features' || o.step === 'plan' ? o.step : null;
   if (!step) return undefined;
-  const scene = typeof o.scene === 'string' ? truncatePrompt(o.scene, 40) : '';
+  const scene = typeof o.scene === 'string' ? truncatePrompt(o.scene, 60) : '';
   const feature = typeof o.feature === 'string' ? truncatePrompt(o.feature, 60) : '';
-  const features = cleanSpecIds(o.kind as TemplateKind, o.features, 'features');
-  const addons = cleanSpecIds(o.kind as TemplateKind, o.addons, 'addons');
+  if (isCustom) {
+    const title = typeof o.title === 'string' ? truncatePrompt(o.title, 24) : '';
+    const brief = typeof o.brief === 'string' ? truncatePrompt(o.brief, 400) : '';
+    const understanding = typeof o.understanding === 'string' ? truncatePrompt(o.understanding, 120) : '';
+    const sceneQ = typeof o.sceneQ === 'string' ? truncatePrompt(o.sceneQ, 60) : '';
+    const featureQ = typeof o.featureQ === 'string' ? truncatePrompt(o.featureQ, 60) : '';
+    const scenes = cleanLabels(o.scenes, 6, 40);
+    const featureOptions = cleanLabels(o.featureOptions, 6, 40);
+    const addonOptions = cleanLabels(o.addonOptions, 6, 40);
+    const autoFill = cleanLabels(o.autoFill, 6, 40);
+    const addons = cleanLabels(o.addons, 6, 60);
+    return {
+      kind: 'custom',
+      step,
+      ...(scene ? { scene } : {}),
+      ...(feature ? { feature } : {}),
+      ...(title ? { title } : {}),
+      ...(brief ? { brief } : {}),
+      ...(understanding ? { understanding } : {}),
+      ...(sceneQ ? { sceneQ } : {}),
+      ...(featureQ ? { featureQ } : {}),
+      ...(scenes.length ? { scenes } : {}),
+      ...(featureOptions.length ? { featureOptions } : {}),
+      ...(addonOptions.length ? { addonOptions } : {}),
+      ...(autoFill.length ? { autoFill } : {}),
+      ...(addons.length ? { addons } : {}),
+    };
+  }
+  const kind = o.kind as TemplateKind;
+  const features = cleanSpecIds(kind, o.features, 'features');
+  const addons = cleanSpecIds(kind, o.addons, 'addons');
   return {
-    kind: o.kind as TemplateKind,
+    kind,
     step,
     ...(scene ? { scene } : {}),
     ...(feature ? { feature } : {}),

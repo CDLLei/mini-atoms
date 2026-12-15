@@ -1,5 +1,5 @@
 import { analyzeIntent, buildIntent, truncatePrompt } from './intent.ts';
-import type { Intent } from './intent.ts';
+import type { Intent, TemplateKind } from './intent.ts';
 import { describeAttachment } from './attachment.ts';
 import type { Attachment } from './attachment.ts';
 import { buildStorageKey, renderTemplate, fallbackTemplate } from '../templates/index.ts';
@@ -233,8 +233,10 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
   }
 
   // 需求澄清流程：3 步（场景 → 功能要素 → 方案确认）；以「做一个…」改口换模板时放弃原流程，按新需求重新路由
-  const requestedFlow = attachment || iterIntent ? undefined : normalizeFlow(opts.flow);
-  let flow: FlowState | undefined = requestedFlow;
+  // mock provider 只处理模板流程；自由创作（kind='custom'）由 llm provider 接管
+  const rf = attachment || iterIntent ? undefined : normalizeFlow(opts.flow);
+  type TemplateFlow = FlowState & { kind: TemplateKind };
+  let flow: TemplateFlow | undefined = rf && rf.kind !== 'custom' ? (rf as TemplateFlow) : undefined;
   if (
     flow &&
     flow.step === 'scene' &&
