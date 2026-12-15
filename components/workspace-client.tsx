@@ -256,6 +256,8 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
   const [attachment, setAttachment] = useState<AttachmentDraft | null>(null);
   const [attachError, setAttachError] = useState('');
   const [attachBusy, setAttachBusy] = useState(false);
+  /** 刷新后恢复上一轮澄清选项，便于直接接着点选 */
+  const [restoredChoices, setRestoredChoices] = useState<string[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -274,6 +276,35 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
 
   const initialPrompt = messages.find((m) => m.role === 'user')?.content ?? project.title;
   const lastPromptRef = useRef(initialPrompt);
+
+  /** 更新澄清状态并落浏览器本地，刷新/重开页面后可接着上一轮继续 */
+  function persistFlow(next: FlowState | null, choices?: string[]) {
+    flowRef.current = next;
+    try {
+      const key = `ma:flow:${project.id}`;
+      if (next) localStorage.setItem(key, JSON.stringify({ ...next, choices: choices ?? [] }));
+      else localStorage.removeItem(key);
+    } catch {
+      /* 存储不可用时忽略，仅保留内存态 */
+    }
+  }
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(`ma:flow:${project.id}`);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as FlowState & { choices?: unknown };
+      if (parsed && parsed.kind && ['scene', 'features', 'plan'].includes(parsed.step)) {
+        flowRef.current = parsed;
+        const choices = Array.isArray(parsed.choices)
+          ? parsed.choices.filter((c): c is string => typeof c === 'string')
+          : [];
+        setRestoredChoices(choices);
+      }
+    } catch {
+      /* 忽略损坏数据 */
+    }
+  }, [project.id]);
 
   function pushLog(text: string, kind: LogItem['kind'] = 'step', role?: string) {
     logIdRef.current += 1;
@@ -375,6 +406,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
       setError('请输入消息或需求');
       return;
     }
+    setRestoredChoices([]);
     lastPromptRef.current = p;
 
     abortRef.current?.abort();
@@ -451,7 +483,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
           } else if (frame.event === 'done') {
             const d = frame.data as { code?: string; index?: number; versionId?: string; ok?: boolean };
             completed = true;
-            flowRef.current = null;
+            persistFlow(null);
             if (d.code) {
               bufferRef.current = d.code;
               setPreview(d.code);
@@ -466,8 +498,8 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
           } else if (frame.event === 'reply') {
             const d = frame.data as { text?: string; choices?: string[]; flow?: FlowState | null };
             completed = true;
-            flowRef.current = d.flow ?? null;
             const choices = Array.isArray(d.choices) ? d.choices : undefined;
+            persistFlow(d.flow ?? null, choices);
             if (choices?.length && window.matchMedia('(max-width: 767px)').matches) setMobilePane('chat');
             const streamId = streamReplyIdRef.current;
             streamReplyIdRef.current = null;
@@ -485,7 +517,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
             }
           } else if (frame.event === 'error') {
             const d = frame.data as { message?: string };
-            flowRef.current = null;
+            persistFlow(null);
             setError(String(d.message ?? '生成失败'));
             pushLog(`生成失败：${d.message ?? '未知错误'}`, 'error');
           }
@@ -494,7 +526,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
       if (!completed && !ac.signal.aborted) setError('连接意外结束，未收到完成事件');
     } catch (err) {
       const e = err as Error;
-      flowRef.current = null;
+      persistFlow(null);
       if (e.name === 'AbortError') {
         pushLog('已停止生成，未保存版本', 'info');
       } else {
@@ -787,6 +819,21 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
                     {m.content}
                   </div>
                 ))}
+                {restoredChoices.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {restoredChoices.map((c) => (
+                      <button
+                        className="rounded-full border border-brand-200 bg-brand-50 px-2.5 py-1 text-left text-xs text-brand-700 hover:bg-brand-100 disabled:opacity-40"
+                        disabled={running}
+                        key={c}
+                        onClick={() => void start(c)}
+                        type="button"
+                      >
+                        {c}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             {logs.map((l) => (

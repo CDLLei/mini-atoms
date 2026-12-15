@@ -19,7 +19,7 @@ export default async function WorkspacePage({
 
   return (
     <WorkspaceClient
-      autoRun={run === '1'}
+      autoRun={run === '1' && !detail.messages.some((m) => m.role === 'assistant')}
       messages={detail.messages}
       project={detail.project}
       provider={getProviderName()}
