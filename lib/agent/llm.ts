@@ -31,12 +31,14 @@ export interface GenerateLlmOptions {
   attachment?: import('./attachment.ts').Attachment;
   flow?: ReturnType<typeof normalizeFlow>;
   existing?: {
-    kind: TemplateKind;
+    kind: TemplateKind | 'custom';
     index?: number;
     title?: string;
     scene?: string;
     features?: string[];
     addons?: string[];
+    /** 自由创作版本的上一版代码（用于迭代修改） */
+    code?: string;
   };
 }
 
@@ -49,8 +51,31 @@ const KIND_TITLE: Record<TemplateKind, string> = {
   slides: '演示文稿',
 };
 
-function analysisTitle(kind: TemplateKind): string {
-  return KIND_TITLE[kind] ?? '应用';
+function analysisTitle(kind: string): string {
+  return KIND_TITLE[kind as TemplateKind] ?? '应用';
+}
+
+// 未命中 6 类模板、但明确是要做「可交互的小应用/小游戏/小工具」时，交给模型自由创作，不回落默认模板
+const FREE_BUILD_WORDS = [
+  '游戏', '小游戏', '贪吃蛇', '俄罗斯方块', '猜数字', '扫雷', '打砖块', '井字棋', '五子棋', '拼图', '迷宫',
+  '猜拳', '骰子', '打地鼠', '弹球', '连连看', '飞机大战', '2048',
+  '计算器', '倒计时', '计时器', '秒表', '番茄钟', '时钟', '日历', '转盘', '抽奖', '画板', '白板', '调色板',
+  '播放器', '编辑器', '翻译', '词典',
+];
+
+function looksLikeFreeBuild(raw: string): boolean {
+  const t = raw.toLowerCase();
+  return FREE_BUILD_WORDS.some((w) => t.includes(w));
+}
+
+function freeTitle(raw: string): string {
+  const cleaned = truncatePrompt(raw, 120)
+    .replace(/^(?:请|帮我|帮忙|麻烦)?\s*(?:使用|用)?\s*(?:react|html|js|vue)?\s*(?:直接生成|生成|做|开发|实现|写|创建|来个|整一个|弄一个)\s*(?:一个|款|个)?/i, '')
+    .replace(/^[，。,.：:\s]+/, '')
+    .trim();
+  const sentence = cleaned.split(/[。！？!?\n]/)[0].trim() || cleaned;
+  const title = truncatePrompt(sentence || raw, 20);
+  return title || '自由创作';
 }
 
 const SYSTEM_PROMPT = [
@@ -195,7 +220,7 @@ async function* relayClarify(
   step: (text: string) => MockEvent,
 ): AsyncGenerator<MockEvent, void, unknown> {
   const events: MockEvent[] = [];
-  for await (const ev of generateMock(opts)) events.push(ev);
+  for await (const ev of generateMock(opts as Parameters<typeof generateMock>[0])) events.push(ev);
   const replyIdx = events.findIndex((e) => e.event === 'reply');
   if (replyIdx < 0) {
     for (const ev of events) yield ev;
@@ -375,10 +400,10 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   if (chatKind) {
     if (chatKind === 'identity') {
       const ok = yield* answerWithModel(opts, step);
-      if (!ok) yield* generateMock(opts);
+      if (!ok) yield* generateMock(opts as Parameters<typeof generateMock>[0]);
       return;
     }
-    yield* generateMock(opts);
+    yield* generateMock(opts as Parameters<typeof generateMock>[0]);
     return;
   }
 
@@ -395,19 +420,24 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   const uniq = (a: string[], b: string[]) => Array.from(new Set([...a, ...b]));
   const existing = opts.existing;
   const isIteration = Boolean(existing && !opts.attachment && looksLikeModification(input));
+  const customExisting = isIteration && existing?.kind === 'custom';
+  // 自由创作：未命中 6 类模板且明确要做交互式应用/游戏/工具，或对自由创作版本继续修改
+  const freeform =
+    customExisting ||
+    (!opts.attachment && !existing && !flow && !analyzeIntent(input).matched && looksLikeFreeBuild(input));
 
   if (!opts.attachment && !isIteration) {
-    if (!flow && classifyQuestion(input)) {
+    if (!freeform && !flow && classifyQuestion(input)) {
       // 通用问答 / 咨询：直接调大模型流式回答，失败回落内置规则回复
       const ok = yield* answerWithModel(opts, step);
-      if (!ok) yield* generateMock(opts);
+      if (!ok) yield* generateMock(opts as Parameters<typeof generateMock>[0]);
       return;
     }
     if (flow && flow.step !== 'plan') {
       yield* relayClarify(opts, step);
       return;
     }
-    if (!flow && !isExplicitSkip(input)) {
+    if (!freeform && !flow && !isExplicitSkip(input)) {
       // 需要先澄清：交给同一决策层判断类型与追问（带模型研判文案）
       yield* relayClarify(opts, step);
       return;
@@ -416,7 +446,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
 
   // 附件（CSV/Markdown 种子、图片主色）走确定性模板：保证种子注入、转义与主题色稳定可靠
   if (opts.attachment) {
-    yield* generateMock(opts);
+    yield* generateMock(opts as Parameters<typeof generateMock>[0]);
     return;
   }
 
@@ -441,14 +471,21 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         `${active.length ? `；将实现：${active.join('、')}` : ''}，进入编码`,
       'Emma · 产品经理',
     );
+  } else if (isIteration && existing && existing.kind === 'custom') {
+    intent = { ...analyzeIntent(input), title: existing.title || freeTitle(input), matched: false };
+    yield step(
+      `理解修改反馈「${truncatePrompt(input, 40)}」→ 基于 v${existing.index ?? 1} 的代码直接修改，其余功能保留`,
+      'Alex · 工程师',
+    );
   } else if (isIteration && existing) {
-    const parsed = extractSpec(existing.kind, input);
+    const exKind = existing.kind as TemplateKind;
+    const parsed = extractSpec(exKind, input);
     const addF = parsed.features.filter((id) => !(existing.features ?? []).includes(id));
     const addA = parsed.addons.filter((id) => !(existing.addons ?? []).includes(id));
     if (!addF.length && !addA.length) {
       // 没识别到可新增能力 → 让 mock 给出针对性选项，不消耗生成调用
       const events: MockEvent[] = [];
-      for await (const ev of generateMock(opts)) events.push(ev);
+      for await (const ev of generateMock(opts as Parameters<typeof generateMock>[0])) events.push(ev);
       for (const ev of events) yield ev;
       return;
     }
@@ -456,8 +493,8 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
       { scene: existing.scene, features: existing.features ?? [], addons: existing.addons ?? [] },
       parsed,
     );
-    const base = buildIntent(existing.kind, input);
-    const added = specLabels(existing.kind, [...addF, ...addA]);
+    const base = buildIntent(exKind, input);
+    const added = specLabels(exKind, [...addF, ...addA]);
     intent = {
       ...base,
       title: existing.title || base.title,
@@ -468,34 +505,50 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     yield step(
       `理解修改反馈「${truncatePrompt(input, 40)}」→ 基于 v${existing.index ?? 1} 增量新增：${added.join('、')}，其余功能保留`,
     );
+  } else if (freeform) {
+    intent = { ...analyzeIntent(input), title: freeTitle(input), matched: false };
+    yield step(`未匹配固定模板 → 交给模型自由创作「${intent.title}」`, 'Emma · 产品经理');
   } else {
     const base = analyzeIntent(input);
     intent = applySpec(base, extractSpec(base.kind, input));
   }
 
-  const storageKey = buildStorageKey(projectId, intent.kind);
-  const activeLabels = specLabels(intent.kind, [
-    ...(intent.features ?? []),
-    ...(intent.addons ?? []),
-  ]);
-  const specBlock = [
-    `应用类型：${intent.kind}（${analysisTitle(intent.kind)}）`,
-    `标题：${intent.title}`,
-    intent.scene ? `使用场景：${intent.scene}` : '',
-    activeLabels.length ? `必须真实实现的功能/增强（不是写进文案，而是可交互）：${activeLabels.join('、')}` : '',
-    `主题色：${intent.theme}`,
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const outKind = freeform ? 'custom' : intent.kind;
+  const storageKey = buildStorageKey(projectId, outKind);
+  const activeLabels = freeform
+    ? []
+    : specLabels(intent.kind, [...(intent.features ?? []), ...(intent.addons ?? [])]);
+  const specBlock = freeform
+    ? [
+        '应用类型：自由创作（不限制固定模板，按用户需求从零设计并实现，不要套用待办/表单/看板等模板）',
+        `标题：${intent.title}`,
+        existing?.kind === 'custom' && existing.code
+          ? `这是上一版代码，请在保留其功能可用的基础上按用户本次要求修改，输出修改后的完整单文件 HTML（不要省略原有内容）：\n${existing.code.slice(0, 18000)}`
+          : '创作要求：小游戏/互动应用要有完整玩法循环、清晰规则说明、操作与得分/重置反馈；小工具要即开即用、反馈清晰；界面要有设计感与创意，让人眼前一亮。',
+        '主题色：自由发挥（保持协调、美观）',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : [
+        `应用类型：${intent.kind}（${analysisTitle(intent.kind)}）`,
+        `标题：${intent.title}`,
+        intent.scene ? `使用场景：${intent.scene}` : '',
+        activeLabels.length ? `必须真实实现的功能/增强（不是写进文案，而是可交互）：${activeLabels.join('、')}` : '',
+        `主题色：${intent.theme}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
   const userPrompt = `用户需求：${input}\n${specBlock}\nlocalStorage key 请使用：${storageKey}`;
 
   yield step('开始理解需求', 'Mike · Team Leader');
   yield step(
-    `已理解需求：这是一个「${analysisTitle(intent.kind)}」应用${activeLabels.length ? `，将实现：${activeLabels.join('、')}` : ''}`,
+    freeform
+      ? `已理解需求：自由创作「${intent.title}」，按你的描述由模型从零设计玩法与界面`
+      : `已理解需求：这是一个「${analysisTitle(intent.kind)}」应用${activeLabels.length ? `，将实现：${activeLabels.join('、')}` : ''}`,
     'Emma · 产品经理',
   );
   yield step(
-    `确定方案：单文件网页应用（主题 ${intent.theme}），数据保存在浏览器本地，刷新不丢失`,
+    `确定方案：单文件网页应用（${freeform ? '主题自由发挥' : `主题 ${intent.theme}`}），数据保存在浏览器本地，刷新不丢失`,
     'Bob · 架构师',
   );
   yield step('开始编写应用代码（流式输出）', 'Alex · 工程师');
@@ -511,9 +564,16 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   const onAbort = () => timeout.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
 
-  const fallback = async function* (_reason: string): AsyncGenerator<MockEvent, void, unknown> {
+  const fallback = async function* (reason: string): AsyncGenerator<MockEvent, void, unknown> {
+    if (freeform) {
+      yield {
+        event: 'error',
+        data: { stage: 'generate', message: `模型生成失败（${reason}），请稍后重试`, retryable: true },
+      };
+      return;
+    }
     yield step('已切换为内置生成方式，继续完成应用');
-    yield* generateMock(opts);
+    yield* generateMock(opts as Parameters<typeof generateMock>[0]);
   };
 
   try {
@@ -615,8 +675,15 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
 
     const check = selfCheck(html);
     if (!check.ok) {
+      if (freeform) {
+        yield {
+          event: 'error',
+          data: { stage: 'generate', message: '模型生成结果未通过自检，请重试', retryable: true },
+        };
+        return;
+      }
       yield step('正在改用更稳妥的方式完成应用');
-      yield* generateMock(opts);
+      yield* generateMock(opts as Parameters<typeof generateMock>[0]);
       return;
     }
 
@@ -626,19 +693,25 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
       event: 'done',
       data: {
         code: html,
-        kind: intent.kind,
-        title: intent.scene || intent.title !== analysisTitle(intent.kind) ? intent.title : `AI 生成 · ${analysisTitle(intent.kind)}`,
+        kind: outKind,
+        title: freeform
+          ? intent.title
+          : intent.scene || intent.title !== analysisTitle(intent.kind)
+            ? intent.title
+            : `AI 生成 · ${analysisTitle(intent.kind)}`,
         chars: html.length,
         selfCheck: check,
-        ...(intent.scene || intent.features?.length || intent.addons?.length
-          ? {
-              meta: {
-                ...(intent.scene ? { scene: intent.scene } : {}),
-                ...(intent.features?.length ? { features: intent.features } : {}),
-                ...(intent.addons?.length ? { addons: intent.addons } : {}),
-              },
-            }
-          : {}),
+        ...(freeform
+          ? {}
+          : intent.scene || intent.features?.length || intent.addons?.length
+            ? {
+                meta: {
+                  ...(intent.scene ? { scene: intent.scene } : {}),
+                  ...(intent.features?.length ? { features: intent.features } : {}),
+                  ...(intent.addons?.length ? { addons: intent.addons } : {}),
+                },
+              }
+            : {}),
       },
     };
   } finally {

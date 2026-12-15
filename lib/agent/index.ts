@@ -10,12 +10,14 @@ export type AgentProvider = 'mock' | 'llm';
 
 /** 已有版本上下文：用于多轮迭代（基于当前版本的功能规格增量修改） */
 export interface ExistingApp {
-  kind: TemplateKind;
+  kind: TemplateKind | 'custom';
   index?: number;
   title?: string;
   scene?: string;
   features?: string[];
   addons?: string[];
+  /** 自由创作版本的上一版代码（仅 llm provider 迭代使用） */
+  code?: string;
 }
 
 export interface GenerateOptions {
@@ -39,7 +41,7 @@ export function getProviderName(): AgentProvider {
 
 // 配了 LLM_API_KEY + LLM_BASE_URL 走真实模型（可再给 LLM_MODEL），否则走内置 mock
 export function generate(opts: GenerateOptions): AsyncGenerator<AgentEvent, void, unknown> {
-  return getProviderName() === 'llm' ? generateLlm(opts) : generateMock(opts);
+  return getProviderName() === 'llm' ? generateLlm(opts) : generateMock(opts as Parameters<typeof generateMock>[0]);
 }
 
 export { analyzeIntent, truncatePrompt, TEMPLATE_LIST, MAX_PROMPT } from './intent.ts';

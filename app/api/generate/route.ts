@@ -44,9 +44,10 @@ export async function POST(request: Request) {
   const current =
     detail.versions.find((v) => v.id === detail.project.currentVersionId) ??
     detail.versions[detail.versions.length - 1];
-  const curKind = (current?.meta?.kind ?? '') as TemplateKind;
+  const curKind = (current?.meta?.kind ?? '') as TemplateKind | 'custom';
+  const isCustom = curKind === 'custom';
   const existing =
-    current && !body.flow && curKind in FEATURES
+    current && !body.flow && (curKind in FEATURES || (isCustom && provider === 'llm'))
       ? {
           kind: curKind,
           index: current.index,
@@ -54,6 +55,7 @@ export async function POST(request: Request) {
           scene: current.meta?.scene,
           features: current.meta?.features,
           addons: current.meta?.addons,
+          ...(isCustom ? { code: current.code } : {}),
         }
       : undefined;
   const encoder = new TextEncoder();

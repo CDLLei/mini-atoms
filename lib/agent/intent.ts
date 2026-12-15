@@ -77,19 +77,28 @@ export function truncatePrompt(raw: string, max = MAX_PROMPT): string {
 }
 
 /**
+ * 去掉否定片段，避免「不是数据概览，不需要图表」被关键词误命中 dashboard
+ * 仅用于意图匹配，不改动原始 prompt
+ */
+function stripNegations(text: string): string {
+  return text.replace(/(?:不是|并非|不要|不需要|无需|不用|别做|别)[^，。,.；;！!？?\n]*/g, ' ');
+}
+
+/**
  * @param hint 附件线索（文件名 + 摘要 + 种子数据），仅当需求正文没命中关键词时才用
  */
 export function analyzeIntent(raw: string, hint?: string): Intent {
   const prompt = truncatePrompt(raw);
   const lower = prompt.toLowerCase();
+  const positive = stripNegations(lower);
   const match = (text: string) => RULES.find((r) => r.words.some((w) => text.includes(w)));
-  const bodyHit = match(lower);
+  const bodyHit = match(positive);
   const hintHit = bodyHit ? undefined : hint ? match(hint.toLowerCase()) : undefined;
   const hit = bodyHit ?? hintHit ?? RULES.find((r) => r.kind === 'todo') ?? RULES[0];
   return {
     kind: hit.kind,
     title: hit.title,
-    keywords: hit.words.filter((w) => lower.includes(w)),
+    keywords: hit.words.filter((w) => positive.includes(w)),
     theme: hit.theme,
     summary: hit.summary,
     prompt,
