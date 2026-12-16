@@ -80,6 +80,16 @@ function looksLikeFreeBuild(raw: string): boolean {
   return FREE_BUILD_WORDS.some((w) => t.includes(w));
 }
 
+// 明确是「做一个可运行产物」而不是写文章/问答：模型误判 none 或不可用时兜底走自由创作
+const BUILD_NOUN_RE =
+  /(网站|网页|页面|应用|app|系统|平台|商城|商店|小程序|工具|程序|游戏|看板|面板|表单|清单|笔记本|播放器|计算器|演示文稿|幻灯片|ppt)/i;
+const CONTENT_ONLY_RE = /(文章|播客|作文|论文|小说|故事|诗歌|邮件|总结|周报|日报|文案|策划书|计划书|演讲稿)/;
+function looksLikeBuild(raw: string): boolean {
+  const t = raw.trim();
+  if (!t || CONTENT_ONLY_RE.test(t)) return false;
+  return BUILD_NOUN_RE.test(t);
+}
+
 // 只有「帮我做个网站」这类没给任何具体方向的泛请求才先给方向菜单；带具体功能/对象的请求交给 AI 分析
 const VAGUE_BROAD_RE =
   /^(?:请|帮我|帮忙|给我)?(?:做|生成|创建|搭建|制作|写|来|搞|弄)?(?:一?[个份款])?(?:网页|网站|页面|应用|app|项目|工具|程序|系统|平台|作品|产品)$/i;
@@ -525,7 +535,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
           yield { event: 'reply', data: { text: q.text, choices: q.choices, flow: q.flow } };
           return;
         }
-        if (freeBuild) {
+        if (freeBuild || looksLikeBuild(input)) {
           const r = customClarifyReply({ kind: 'custom' }, input, freeTitle(input));
           yield step(r.stepText, 'Emma · 产品经理');
           yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
@@ -535,6 +545,13 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         return;
       }
       if (analysis.kind === 'none') {
+        // 模型把建站/做系统类需求误判成内容问答：按实际输入兜底改走自由创作澄清
+        if (looksLikeBuild(input)) {
+          const r = customClarifyReply({ kind: 'custom' }, input, freeTitle(input));
+          yield step(r.stepText, 'Emma · 产品经理');
+          yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
+          return;
+        }
         yield step('AI 判断：这是内容/知识类请求，不属于要做可交互应用 → 直接回答，不生成应用', 'Emma · 产品经理');
         yield { event: 'reply', data: { text: qaReply(input).text } };
         return;

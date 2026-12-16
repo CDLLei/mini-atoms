@@ -187,8 +187,9 @@ function viewStepText(text: string): string | null {
     return t.replace(/^需求澄清（3\/3）：方案确认 → /, '确认方案：').replace(/，进入编码$/, '，开始生成');
   }
   if (t.startsWith('AI 判断：')) {
+    if (t.includes('内容/知识类请求')) return null;
     const title = t.match(/判定为「([^」]+)」/)?.[1];
-    return `已理解需求：要做的是「${title ?? '小应用'}」，先确认几个关键点`;
+    return title ? `已理解需求：要做的是「${title}」，先确认几个关键点` : '已理解需求，先确认几个关键点';
   }
   if (t.startsWith('检测到「直接生成」')) {
     const title = t.match(/类型「([^」]+)」/)?.[1];
