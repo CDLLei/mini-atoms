@@ -322,8 +322,25 @@ function looksTruncated(text: string): boolean {
   return /(?:是|为|在|于|：|:|，|,|、|的)$/.test(t);
 }
 
+// 已有项目里的提问：附上项目背景，让模型知道当前版本已生成、可下载，不把提问当修改需求重新生成
+function existingProjectContext(existing: NonNullable<GenerateLlmOptions['existing']>): string {
+  const ver = `v${existing.index ?? 1}`;
+  const name = existing.title ? `「${existing.title}」` : '当前应用';
+  const kindLabel = existing.kind === 'custom' ? '自由创作' : existing.kind;
+  return [
+    `【当前项目背景】用户已有生成版本 ${ver}${name}（类型：${kindLabel}），已通过生成自检；右侧可实时预览，可导出单文件 HTML 或项目 zip；数据保存在浏览器 localStorage，下载后可直接本地打开使用。`,
+    '【重要】用户这句话是在提问 / 确认，不是要求修改代码：请结合上述背景直接、简明回答，不要声称已重新生成或修改。若用户确实想增改功能，在回答末尾用一句话提示他直接说出要改的点即可。',
+  ].join('\n');
+}
+
+function existingQaFallback(existing: NonNullable<GenerateLlmOptions['existing']>): string {
+  const ver = `v${existing.index ?? 1}`;
+  const name = existing.title ? `「${existing.title}」` : '当前应用';
+  return `当前 ${ver}${name}已生成并通过自检，右侧可直接预览；点「导出」可下载 HTML 或项目 zip，本地直接打开即可使用，数据保存在浏览器 localStorage，刷新不丢。如果你发现哪里不对或想加功能，直接说出要改的点（例如「加上导出 CSV」），我会基于 ${ver} 修改。`;
+}
+
 // 通用问答 / 咨询：直接调大模型并流式回传（reply_delta），失败返回 false 由调用方回落规则回复
-async function* answerWithModel(opts: GenerateLlmOptions, step: StepFn): AsyncGenerator<MockEvent, boolean, unknown> {
+async function* answerWithModel(opts: GenerateLlmOptions, step: StepFn, systemExtra?: string): AsyncGenerator<MockEvent, boolean, unknown> {
   const { prompt, signal } = opts;
   const apiKey = process.env.LLM_API_KEY ?? '';
   const baseUrl = (process.env.LLM_BASE_URL ?? '').replace(/\/+$/, '');
@@ -356,7 +373,7 @@ async function* answerWithModel(opts: GenerateLlmOptions, step: StepFn): AsyncGe
           temperature: 0.6,
           max_tokens: 900,
           messages: [
-            { role: 'system', content: qaSystemPrompt() },
+            { role: 'system', content: qaSystemPrompt() + (systemExtra ? `\n${systemExtra}` : '') },
             { role: 'user', content: input },
           ],
         }),
@@ -464,7 +481,9 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   const flow = normalizeFlow(opts.flow);
   const uniq = (a: string[], b: string[]) => Array.from(new Set([...a, ...b]));
   const existing = opts.existing;
-  const isIteration = Boolean(existing && !opts.attachment && looksLikeModification(input));
+  // 已有项目里只是提问（即便命中「有问题」等反馈词）：先直接回答，不触发重新生成
+  const askInExisting = Boolean(existing && !flow && !opts.attachment && classifyQuestion(input));
+  const isIteration = Boolean(existing && !opts.attachment && !askInExisting && looksLikeModification(input));
   const customExisting = isIteration && existing?.kind === 'custom';
   const ruleBase = analyzeIntent(input);
   const ruleMatched = ruleBase.matched;
@@ -525,8 +544,15 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   if (!opts.attachment && !isIteration) {
     if (!flow && classifyQuestion(input)) {
       // 通用问答 / 咨询：直接调大模型流式回答，失败回落内置规则回复
-      const ok = yield* answerWithModel(opts, step);
-      if (!ok) yield* generateMock(opts as Parameters<typeof generateMock>[0]);
+      const ok = yield* answerWithModel(opts, step, existing ? existingProjectContext(existing) : undefined);
+      if (!ok) {
+        if (existing) {
+          yield step('模型暂不可用，按当前项目状态直接回答', 'Alex · 工程师');
+          yield { event: 'reply', data: { text: existingQaFallback(existing) } };
+        } else {
+          yield* generateMock(opts as Parameters<typeof generateMock>[0]);
+        }
+      }
       return;
     }
     if (flow && flow.kind !== 'custom' && flow.step !== 'plan') {

@@ -167,10 +167,12 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
 
   const existing = opts.existing;
 
+  // 已有项目里只是提问（不是改代码）：不当作迭代修改，交给下方通用问答直接回答
+  const askInExisting = Boolean(existing && !attachment && !normalizeFlow(opts.flow) && classifyQuestion(input));
   // 已有版本的迭代修改：把反馈理解为对现有应用的新增需求（不落到通用问答）
   let iterIntent: Intent | null = null;
   let iterText = '';
-  if (existing && !attachment && looksLikeModification(input)) {
+  if (existing && !attachment && !askInExisting && looksLikeModification(input)) {
     const existingFeatures = existing.features ?? [];
     const existingAddons = existing.addons ?? [];
     const parsed = extractSpec(existing.kind, input);

@@ -26,6 +26,11 @@ const QA_GENERAL = /(现在几点|今天几号|今天星期几|现在什么时�
 // 通用知识/科普式提问（如「用大约200字介绍一下 HTTP 和 HTTPS 的区别」）：不含明确构建指令时按问答处理
 const QA_ASK = /(介绍一下|解释一下|说明一下|讲讲|说说|科普|是什么意思|有什么区别|的区别|怎么理解)/;
 const BUILD_CMD = /(帮我|给我|做一?[个份]|生成|创建|搭建|制作)/;
+// 句尾疑问词（常见于不带问号的提问，如「我可以直接下载使用吗」「数据保存在哪里」）
+const QA_TAIL = /((吗|嘛)|哪里|哪儿|在哪)[?？]?\s*$/;
+// 明确的改代码/提需求动作词：出现时优先按修改需求处理，不当作提问（如「能加个导出功能吗」）
+const CHANGE_CUE =
+  /(帮我|给我|加上?|加个|加一个|增加|添加|再加|补充|改成|换成|去掉|删掉|删除|新增|优化|调整|修复|修改|重做|重新生成)/;
 
 export const CLARIFY_CHOICES = [
   '做一个待办清单',
@@ -58,6 +63,7 @@ export function classifyQuestion(raw: string): boolean {
   if (QA_START.test(t)) return true;
   if (QA_TIME.test(t) || QA_TIME_SHORT.test(t) || QA_GENERAL.test(t)) return true;
   if (QA_ASK.test(t) && !BUILD_CMD.test(t)) return true;
+  if (QA_TAIL.test(t) && !CHANGE_CUE.test(t)) return true;
   if (/[?？]\s*$/.test(t) && !/(帮我|给我)/.test(t)) return true;
   return false;
 }
