@@ -40,9 +40,17 @@ export async function POST(request: Request) {
   if (lastUser?.content !== prompt) await addMessage(projectId, 'user', prompt);
 
   const reqFlow = normalizeFlow(body.flow);
+  const provider = getProviderName();
+  // 最近对话（供 AI 意图路由理解上下文）；不含本次刚写入的这条
+  const history = detail.messages
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .slice(-8)
+    .map((m) => ({ role: m.role, content: m.content }));
+
   // 没有澄清流程状态时只发来「继续 / 好的」：回退到本项目最近一条实质需求，避免被当成无上下文问答
+  // 接了 AI 路由后交给模型结合对话上下文判断意图，规则回退仅用于非 llm 场景
   let effectivePrompt = prompt;
-  if (!reqFlow && isContinueOption(prompt)) {
+  if (provider !== 'llm' && !reqFlow && isContinueOption(prompt)) {
     const PROGRESS_CHECK_RE = /^.{0,10}(了吗|了没|好了没|好没好|完了没)[?？]?$/;
     const isSubstantive = (s: string) => {
       const t = s.trim();
@@ -58,7 +66,6 @@ export async function POST(request: Request) {
     else if (title && isSubstantive(title)) effectivePrompt = title;
   }
 
-  const provider = getProviderName();
   // 当前版本的规格上下文：有已生成版本且不是澄清流程时，允许用户用「不对呀，没有时间呀」直接迭代修改
   const current =
     detail.versions.find((v) => v.id === detail.project.currentVersionId) ??
@@ -111,6 +118,7 @@ export async function POST(request: Request) {
           attachment: attachment ?? undefined,
           flow: reqFlow,
           existing,
+          history,
         })) {
           // 大模型流式回复片段：直接透传，不落库；完整文本随最终 reply 事件落一条 assistant 消息
           if (ev.event === 'reply_delta') {

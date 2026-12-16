@@ -107,6 +107,7 @@ export function buildBackendProject(recipe: BackendRecipe): { html: string; file
 export async function* generateBackend(
   opts: GenerateOptions,
   recipe: BackendRecipe,
+  override?: { rebuild?: boolean; recipe?: string },
 ): AsyncGenerator<AgentEvent, void, unknown> {
   const { signal, prompt } = opts;
   const mode = opts.mode === 'engineer' ? 'engineer' : 'team';
@@ -125,7 +126,10 @@ export async function* generateBackend(
   if (ex && ex.kind === 'backend') {
     // 已有后端版本的后续消息：仅当明确重新描述完整后端需求时才生成新版本，否则如实说明限制
     const fresh = detectBackendRecipe(prompt);
-    const rebuild = !!fresh && !looksLikeModification(prompt) && !classifyChat(prompt);
+    const rebuild =
+      override?.rebuild !== undefined
+        ? override.rebuild
+        : !!fresh && !looksLikeModification(prompt) && !classifyChat(prompt);
     if (!rebuild) {
       const title = ex.title || (recipeById(ex.recipe) ?? RECIPE_OPS).appTitle;
       assertAlive(signal);
@@ -144,7 +148,7 @@ export async function* generateBackend(
       };
       return;
     }
-    recipe = fresh;
+    recipe = recipeById(override?.recipe) ?? fresh ?? recipe;
   }
 
   const built = buildBackendProject(recipe);

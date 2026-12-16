@@ -7,6 +7,8 @@ import { classifyChat, classifyQuestion, isBroadRequest, qaReply, isTimeQuestion
 import {
   normalizeFlow,
   refineSceneQuestion,
+  DEFAULT_OPTION,
+  CONFIRM_OPTION,
   isDefaultOption,
   isConfirmOption,
   isContinueOption,
@@ -15,6 +17,7 @@ import {
   isDetailedRequirement,
   applyFlowToIntent,
 } from './refine.ts';
+import type { RouteDecision } from './router.ts';
 import {
   analyzeRequest,
   customClarifyReply,
@@ -47,15 +50,19 @@ export interface GenerateLlmOptions {
   attachment?: import('./attachment.ts').Attachment;
   flow?: ReturnType<typeof normalizeFlow>;
   existing?: {
-    kind: TemplateKind | 'custom';
+    kind: TemplateKind | 'custom' | 'backend';
     index?: number;
     title?: string;
     scene?: string;
     features?: string[];
     addons?: string[];
+    /** 后端项目模板标识（ops / vuln） */
+    recipe?: string;
     /** 自由创作版本的上一版代码（用于迭代修改） */
     code?: string;
   };
+  /** AI 意图路由器的决策（存在时以模型判断为准，取代关键词规则） */
+  route?: RouteDecision;
 }
 
 const KIND_TITLE: Record<TemplateKind, string> = {
@@ -211,7 +218,7 @@ function abortError(): DOMException {
 }
 
 // 非流式调用模型做“判断/改写”（需求分析、澄清文案增强），失败返回 null 由规则文案兜底
-async function askModel(
+export async function askModel(
   system: string,
   user: string,
   maxTokens = 220,
@@ -263,9 +270,11 @@ const ENRICH_SYSTEM = [
 async function* relayClarify(
   opts: GenerateLlmOptions,
   step: (text: string) => MockEvent,
+  inputOverride?: string,
 ): AsyncGenerator<MockEvent, void, unknown> {
+  const mockOpts = inputOverride !== undefined ? { ...opts, prompt: inputOverride } : opts;
   const events: MockEvent[] = [];
-  for await (const ev of generateMock(opts as Parameters<typeof generateMock>[0])) events.push(ev);
+  for await (const ev of generateMock(mockOpts as Parameters<typeof generateMock>[0])) events.push(ev);
   const replyIdx = events.findIndex((e) => e.event === 'reply');
   if (replyIdx < 0) {
     for (const ev of events) yield ev;
@@ -275,7 +284,7 @@ async function* relayClarify(
   if (replyEv.event === 'reply') {
     const brief = await askModel(
       ENRICH_SYSTEM,
-      `用户当前输入：${truncatePrompt(opts.prompt, 200)}\n系统已判定类型/状态：${replyEv.data.flow ? `${replyEv.data.flow.kind} · ${replyEv.data.flow.step}` : '对话回复'}`,
+      `用户当前输入：${truncatePrompt(mockOpts.prompt, 200)}\n系统已判定类型/状态：${replyEv.data.flow ? `${replyEv.data.flow.kind} · ${replyEv.data.flow.step}` : '对话回复'}`,
     );
     if (brief) {
       yield step('正在分析你的需求…');
@@ -449,7 +458,8 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   const apiKey = process.env.LLM_API_KEY ?? '';
   const baseUrl = (process.env.LLM_BASE_URL ?? '').replace(/\/+$/, '');
   const model = process.env.LLM_MODEL || 'gpt-4o-mini';
-  const input = truncatePrompt(prompt);
+  const route = opts.route;
+  let input = truncatePrompt(prompt);
 
   let stepNo = 0;
   const step: StepFn = (text, role) => ({
@@ -457,8 +467,28 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     data: { id: `l${++stepNo}`, text, ts: Date.now(), role },
   });
 
-  // 身份/能力类问答交给大模型；纯问候/致谢/确认保留本地快速回复
-  const chatKind = classifyChat(input);
+  // AI 路由判定为对话 / 问答：直接由模型回答（已有项目时附上项目背景），不进入生成链路
+  if (route && (route.action === 'chat' || route.action === 'question')) {
+    const qaCtx = route.action === 'question' && opts.existing ? existingProjectContext(opts.existing) : undefined;
+    const ok = yield* answerWithModel(opts, step, qaCtx);
+    if (!ok) {
+      if (route.action === 'question') {
+        if (opts.existing) {
+          yield step('模型暂不可用，按当前项目状态直接回答', 'Alex · 工程师');
+          yield { event: 'reply', data: { text: existingQaFallback(opts.existing) } };
+        } else {
+          yield step('模型暂不可用，按问答方式回复', 'Alex · 工程师');
+          yield { event: 'reply', data: qaReply(input) };
+        }
+      } else {
+        yield* generateMock(opts as Parameters<typeof generateMock>[0]);
+      }
+    }
+    return;
+  }
+
+  // 身份/能力类问答交给大模型；纯问候/致谢/确认保留本地快速回复（无 AI 路由时的规则兜底）
+  const chatKind = route ? null : classifyChat(input);
   if (chatKind) {
     if (chatKind === 'identity') {
       const ok = yield* answerWithModel(opts, step);
@@ -469,7 +499,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     return;
   }
 
-  if (input.length < 3 && !isContinueOption(input)) {
+  if (!route && input.length < 3 && !isContinueOption(input)) {
     yield {
       event: 'error',
       data: { stage: 'analyze', message: '需求描述太短，请至少输入 3 个字', retryable: true },
@@ -480,10 +510,27 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   // 1) 路由：问答 / 澄清流程 / AI 需求分析（判断类型 + 基于实际输入发散澄清选项）
   const flow = normalizeFlow(opts.flow);
   const uniq = (a: string[], b: string[]) => Array.from(new Set([...a, ...b]));
-  const existing = opts.existing;
+  const existingRaw = opts.existing;
+  // AI 判 build：忽略已有版本，按全新需求生成
+  const existing = route?.action === 'build' ? undefined : existingRaw;
+  // flow_answer：把模型给出的作答方式归一化成流程状态机可解析的规范输入
+  if (route?.action === 'flow_answer' && flow) {
+    if (route.flowAnswer === 'default' || route.flowAnswer === 'skip') input = DEFAULT_OPTION;
+    else if (route.flowAnswer === 'confirm') input = flow.step === 'plan' ? CONFIRM_OPTION : '继续';
+    else if (route.flowAnswer === 'continue') input = '继续';
+  }
   // 已有项目里只是提问（即便命中「有问题」等反馈词）：先直接回答，不触发重新生成
-  const askInExisting = Boolean(existing && !flow && !opts.attachment && classifyQuestion(input));
-  const isIteration = Boolean(existing && !opts.attachment && !askInExisting && looksLikeModification(input));
+  // 有 AI 路由时以路由为准：modify 强制走迭代，flow_answer 不走迭代，其余由路由决定
+  const askInExisting =
+    route?.action === 'modify' || route?.action === 'flow_answer'
+      ? false
+      : Boolean(existing && !flow && !opts.attachment && classifyQuestion(input));
+  const isIteration =
+    route?.action === 'modify'
+      ? Boolean(existing && !opts.attachment)
+      : route && route.action !== undefined
+        ? false
+        : Boolean(existing && !opts.attachment && !askInExisting && looksLikeModification(input));
   const customExisting = isIteration && existing?.kind === 'custom';
   const ruleBase = analyzeIntent(input);
   const ruleMatched = ruleBase.matched;
@@ -542,7 +589,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   }
 
   if (!opts.attachment && !isIteration) {
-    if (!flow && classifyQuestion(input)) {
+    if (!flow && !route && classifyQuestion(input)) {
       // 通用问答 / 咨询：直接调大模型流式回答，失败回落内置规则回复
       const ok = yield* answerWithModel(opts, step, existing ? existingProjectContext(existing) : undefined);
       if (!ok) {
@@ -556,22 +603,41 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
       return;
     }
     if (flow && flow.kind !== 'custom' && flow.step !== 'plan') {
-      yield* relayClarify(opts, step);
+      yield* relayClarify(opts, step, input);
       return;
     }
     if (!flow && !customExisting && !isExplicitSkip(input)) {
-      // 泛泛的「帮我做个网站」：先给方向选项；其余交给 AI 按实际输入判断类型并发散澄清
-      if (!ruleMatched && !freeBuild && isVagueBroad(input)) {
-        yield* relayClarify(opts, step);
-        return;
-      }
-      yield step('AI 正在分析需求类型与关键信息…', 'Emma · 产品经理');
-      const analysis = await analyzeRequest(
-        input,
-        { ruleKind: ruleBase.kind, ruleMatched, freeBuild },
-        askModel,
-        signal,
-      );
+      const routeKind = route?.action === 'build' && route.kind && route.kind !== 'custom' ? route.kind : null;
+      if (routeKind) {
+        // AI 路由已判定类型：模板类不再二次调用模型分析，直接按模板进入澄清或直出
+        if (isRequirementClear(routeKind, input)) {
+          autoClearKind = routeKind;
+          yield step(
+            `AI 理解：${route?.understanding || `需求「${truncatePrompt(input, 20)}」`} → 按「${analysisTitle(routeKind)}」模板，需求已说清多项功能重点，跳过澄清直接编码`,
+            'Emma · 产品经理',
+          );
+        } else {
+          const q = refineSceneQuestion(routeKind, input);
+          yield step(
+            `AI 理解：${route?.understanding || `「${truncatePrompt(input, 20)}」`} → 按「${analysisTitle(routeKind)}」模板确认需求（可多选 / 可直接写想法）`,
+            'Emma · 产品经理',
+          );
+          yield { event: 'reply', data: { text: q.text, choices: q.choices, flow: q.flow } };
+          return;
+        }
+      } else {
+        // 泛泛的「帮我做个网站」：先给方向选项；其余交给 AI 按实际输入判断类型并发散澄清
+        if (!ruleMatched && !freeBuild && isVagueBroad(input) && route?.action !== 'build') {
+          yield* relayClarify(opts, step);
+          return;
+        }
+        yield step('AI 正在分析需求类型与关键信息…', 'Emma · 产品经理');
+        const analysis = await analyzeRequest(
+          input,
+          { ruleKind: ruleBase.kind, ruleMatched, freeBuild },
+          askModel,
+          signal,
+        );
       if (signal?.aborted) throw abortError();
       if (!analysis) {
         // 模型不可用：命中模板沿用规则分类；游戏/工具类走自由创作澄清；其余回退原决策层
@@ -648,6 +714,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         yield { event: 'reply', data: { text: q.text, choices: q.choices, flow: q.flow } };
         return;
       }
+      }
     }
   }
 
@@ -694,6 +761,31 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     const addF = parsed.features.filter((id) => !(existing.features ?? []).includes(id));
     const addA = parsed.addons.filter((id) => !(existing.addons ?? []).includes(id));
     if (!addF.length && !addA.length) {
+      if (route?.action === 'modify') {
+        // 模型判定是修改意图、但没有落到可按模板开关增量新增的能力项：列出尚未启用项供点选，不盲目重生成
+        const have = new Set([...(existing.features ?? []), ...(existing.addons ?? [])]);
+        const remain = [...FEATURES[exKind], ...ADDONS[exKind]]
+          .filter((d) => !have.has(d.id))
+          .map((d) => d.label)
+          .slice(0, 6);
+        yield step(
+          `收到修改需求「${truncatePrompt(input, 40)}」→ 当前 v${existing.index ?? 1}「${existing.title || analysisTitle(exKind)}」未识别到可直接新增的功能项`,
+          'Alex · 工程师',
+        );
+        yield {
+          event: 'reply',
+          data: {
+            text: [
+              `收到你的修改需求「${truncatePrompt(input, 40)}」。当前 v${existing.index ?? 1} 是「${existing.title || analysisTitle(exKind)}」${analysisTitle(exKind)}应用，我暂时没有识别到能按模板能力开关直接新增的功能项。`,
+              remain.length
+                ? '可以点选下面还没启用的能力，我会基于当前版本增量加上并保留已有功能：'
+                : '当前模板能力已全部启用；如果要做界面或交互层面的定制修改，可以换成自由创作方式重新描述需求。',
+            ].join('\n'),
+            ...(remain.length ? { choices: remain } : {}),
+          },
+        };
+        return;
+      }
       // 没识别到可新增能力 → 让 mock 给出针对性选项，不消耗生成调用
       const events: MockEvent[] = [];
       for await (const ev of generateMock(opts as Parameters<typeof generateMock>[0])) events.push(ev);
@@ -723,7 +815,15 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     const base = buildIntent(autoClearKind, input);
     intent = applySpec(base, extractSpec(autoClearKind, input));
   } else if (!flow && isExplicitSkip(input)) {
-    if (ruleMatched && !freeBuild) {
+    const routeKind = route?.action === 'build' && route.kind && route.kind !== 'custom' ? route.kind : null;
+    if (routeKind) {
+      const base = buildIntent(routeKind, input);
+      intent = applySpec(base, extractSpec(routeKind, input));
+      yield step(
+        `检测到「直接生成」指令 → 跳过澄清，按「${analysisTitle(routeKind)}」模板直接编码`,
+        'Emma · 产品经理',
+      );
+    } else if (ruleMatched && !freeBuild) {
       const base = analyzeIntent(input);
       intent = applySpec(base, extractSpec(base.kind, input));
       yield step(
