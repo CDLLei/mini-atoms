@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { injectGuard } from '@/lib/agent/guard';
 import type { Attachment, AttachmentKind } from '@/lib/agent/attachment';
 import type { FlowState } from '@/lib/agent/refine';
+import { DEFAULT_OPTION, CONFIRM_OPTION, isDefaultOption, isConfirmOption } from '@/lib/agent/refine';
 import { csvSeed, jsonSeed, parseCsv, textSeed } from '@/lib/attachment-parse';
 import { filesOrSplit, splitProject } from '@/lib/project-files';
 import type { ProjectFile } from '@/lib/project-files';
@@ -200,6 +201,7 @@ function viewStepText(text: string): string | null {
     return scene ? `已确认场景：「${scene}」` : '已确认使用场景';
   }
   if (t.startsWith('需求澄清（2/3）')) return '已确认功能重点';
+  if (t.startsWith('需求澄清（2/2）')) return t.replace(/^需求澄清（2\/2）：/, '');
   if (t.startsWith('检查需求：')) return '需求还比较宽泛，先确认一下方向';
   if (t.startsWith('收到修改反馈')) return '收到修改要求，基于上一版继续调整';
   if (
@@ -209,7 +211,7 @@ function viewStepText(text: string): string | null {
   ) {
     return null;
   }
-  if (t.startsWith('需求澄清（')) return t.replace(/^需求澄清（\d\/3）：/, '');
+  if (t.startsWith('需求澄清（')) return t.replace(/^需求澄清（\d\/\d）：/, '');
   if (t.startsWith('Engineer Mode：')) {
     return t.replace(/^Engineer Mode：跳过团队编排，直接开工 — /, '');
   }
@@ -225,7 +227,7 @@ function viewReplyText(text: string): string {
     .replace(/^【发散建议】/gm, '')
     .replace(/^【主动补充】/gm, '')
     .replace(/^【AI 方案确认】/gm, '方案确认：')
-    .replace(/^第 [123]\/3 步：/gm, '')
+    .replace(/^第 \d(?:\/\d)? 步：/gm, '')
     .trim();
 }
 
@@ -259,6 +261,12 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
   const [attachBusy, setAttachBusy] = useState(false);
   /** 刷新后恢复上一轮澄清选项，便于直接接着点选 */
   const [restoredChoices, setRestoredChoices] = useState<string[]>([]);
+  /** 澄清选项多选：已点选的选项（不含「直接生成 / 确认」这类即时动作项） */
+  const [picked, setPicked] = useState<string[]>([]);
+  /** 当前多选归属哪组选项（日志 id；-1 表示刷新恢复的选项） */
+  const [pickedFor, setPickedFor] = useState<number | null>(null);
+  /** 当前是否处于澄清流程中（用于输入框提示语） */
+  const [flowStep, setFlowStep] = useState<FlowState['step'] | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -270,6 +278,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
   /** 正在流式接收的大模型回复对应日志项 id（null 表示当前没有流式回复） */
   const streamReplyIdRef = useRef<number | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const codeBoxRef = useRef<HTMLPreElement | null>(null);
   const savedTitleRef = useRef(project.title);
   /** 进行中的需求澄清流程（后端无状态，由前端随下一次请求带回） */
@@ -285,6 +294,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
   /** 更新澄清状态并落浏览器本地，刷新/重开页面后可接着上一轮继续 */
   function persistFlow(next: FlowState | null, choices?: string[]) {
     flowRef.current = next;
+    setFlowStep(next?.step ?? null);
     try {
       const key = `ma:flow:${project.id}`;
       if (next) localStorage.setItem(key, JSON.stringify({ ...next, choices: choices ?? [] }));
@@ -301,6 +311,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
       const parsed = JSON.parse(raw) as FlowState & { choices?: unknown };
       if (parsed && parsed.kind && ['scene', 'features', 'plan'].includes(parsed.step)) {
         flowRef.current = parsed;
+        setFlowStep(parsed.step);
         const choices = Array.isArray(parsed.choices)
           ? parsed.choices.filter((c): c is string => typeof c === 'string')
           : [];
@@ -432,6 +443,8 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
       };
     }
     setRestoredChoices([]);
+    setPicked([]);
+    setPickedFor(null);
     lastPromptRef.current = p;
 
     abortRef.current?.abort();
@@ -700,6 +713,107 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
     await start(lastPromptRef.current);
   }
 
+  // ===== 澄清选项交互：普通项可多选，动作项（直接生成 / 确认）点击即执行，随时可自由输入 =====
+  const isInstantChoice = (c: string) =>
+    c === DEFAULT_OPTION || c === CONFIRM_OPTION || isDefaultOption(c) || isConfirmOption(c);
+
+  function togglePick(owner: number, c: string) {
+    if (runningRef.current) return;
+    if (pickedFor !== owner) {
+      setPickedFor(owner);
+      setPicked([c]);
+      return;
+    }
+    setPicked((prev) => (prev.includes(c) ? prev.filter((x) => x !== c) : [...prev, c]));
+  }
+
+  function composePrompt(typed: string) {
+    const parts: string[] = [];
+    if (picked.length > 0) parts.push(picked.join('、'));
+    const t = typed.trim();
+    if (t) parts.push(t);
+    return parts.join('；');
+  }
+
+  function submitFromInput() {
+    const text = composePrompt(prompt);
+    const fallback = attachment ? `根据附件「${attachment.name}」生成应用` : '';
+    void start(text || fallback);
+  }
+
+  function renderChoices(choices: string[], owner: number) {
+    const selectables = choices.filter((c) => !isInstantChoice(c));
+    const active = pickedFor === owner ? picked : [];
+    return (
+      <div className="mt-2 space-y-1.5">
+        <div className="flex flex-wrap gap-2">
+          {choices.map((c) => {
+            const instant = isInstantChoice(c);
+            const on = active.includes(c);
+            return (
+              <button
+                className={
+                  instant
+                    ? 'rounded-full border border-brand-300 bg-white px-2.5 py-1 text-left text-xs font-medium text-brand-700 hover:bg-brand-50 disabled:opacity-40'
+                    : on
+                      ? 'rounded-full border border-brand-600 bg-brand-600 px-2.5 py-1 text-left text-xs text-white disabled:opacity-40'
+                      : 'rounded-full border border-brand-200 bg-brand-50 px-2.5 py-1 text-left text-xs text-brand-700 hover:bg-brand-100 disabled:opacity-40'
+                }
+                disabled={running}
+                key={c}
+                onClick={() => (instant ? void start(c) : togglePick(owner, c))}
+                type="button"
+              >
+                {on ? `✓ ${c}` : c}
+              </button>
+            );
+          })}
+        </div>
+        {selectables.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+            <span>可多选；也可以直接写自己的想法</span>
+            {active.length > 0 && (
+              <>
+                <span className="rounded bg-brand-50 px-1.5 py-0.5 text-brand-700">已选 {active.length} 项</span>
+                <button
+                  className="rounded-md bg-brand-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-brand-700 disabled:opacity-40"
+                  disabled={running}
+                  onClick={() => {
+                    const typed = prompt.trim();
+                    const parts = [...active, ...(typed ? [typed] : [])];
+                    void start(parts.join('；'));
+                  }}
+                  type="button"
+                >
+                  提交已选（{active.length}）
+                </button>
+                <button
+                  className="text-slate-400 hover:text-slate-600 disabled:opacity-40"
+                  disabled={running}
+                  onClick={() => {
+                    setPicked([]);
+                    setPickedFor(null);
+                  }}
+                  type="button"
+                >
+                  清空
+                </button>
+              </>
+            )}
+            <button
+              className="text-brand-600 hover:underline disabled:opacity-40"
+              disabled={running}
+              onClick={() => inputRef.current?.focus()}
+              type="button"
+            >
+              ✎ 我自己写
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const guardedPreview = useMemo(() => injectGuard(preview || EMPTY_DOC, project.id), [preview, project.id]);
 
   const currentVersion = versions.find((v) => v.id === currentVersionId);
@@ -843,21 +957,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
                     {m.content}
                   </div>
                 ))}
-                {restoredChoices.length > 0 && (
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    {restoredChoices.map((c) => (
-                      <button
-                        className="rounded-full border border-brand-200 bg-brand-50 px-2.5 py-1 text-left text-xs text-brand-700 hover:bg-brand-100 disabled:opacity-40"
-                        disabled={running}
-                        key={c}
-                        onClick={() => void start(c)}
-                        type="button"
-                      >
-                        {c}
-                      </button>
-                    ))}
-                  </div>
-                )}
+                {restoredChoices.length > 0 && renderChoices(restoredChoices, -1)}
               </div>
             )}
             {logs.map((l) => (
@@ -887,21 +987,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
                   </span>
                 )}
                 <div className={`whitespace-pre-line break-words ${l.role ? 'text-[13px]' : ''}`}>{l.text}</div>
-                {l.choices && l.choices.length > 0 && (
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    {l.choices.map((c) => (
-                      <button
-                        className="rounded-full border border-brand-200 bg-brand-50 px-2.5 py-1 text-left text-xs text-brand-700 hover:bg-brand-100 disabled:opacity-40"
-                        disabled={running}
-                        key={c}
-                        onClick={() => void start(c)}
-                        type="button"
-                      >
-                        {c}
-                      </button>
-                    ))}
-                  </div>
-                )}
+                {l.choices && l.choices.length > 0 && renderChoices(l.choices, l.id)}
               </div>
             ))}
             {running && (
@@ -939,9 +1025,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
             className="border-t border-slate-200 p-3"
             onSubmit={(e) => {
               e.preventDefault();
-              void start(
-                prompt.trim() || (attachment ? `根据附件「${attachment.name}」生成应用` : ''),
-              );
+              submitFromInput();
             }}
           >
             <div className="mb-2 flex flex-wrap items-center gap-1">
@@ -1025,17 +1109,27 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
               className="w-full resize-none rounded-lg border border-slate-200 bg-slate-50 p-2 text-sm outline-none focus:border-brand-400 focus:bg-white focus:ring-2 focus:ring-brand-100"
               maxLength={500}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="按提示点选项或直接说想法；想跳过澄清可直接写「直接生成」"
+              placeholder={
+                flowStep
+                  ? '点上面选项可多选，也能直接在这里写自己的想法；想跳过澄清可写「直接生成」'
+                  : '直接说你想做什么；也可以点上方选项（可多选）'
+              }
+              ref={inputRef}
               rows={2}
               value={prompt}
             />
+            {picked.length > 0 && (
+              <p className="mt-1.5 text-[11px] text-brand-700">
+                已选 {picked.length} 项：{picked.join('、')}（发送时会和输入框里的补充一起提交）
+              </p>
+            )}
             <div className="mt-2 flex items-center gap-2">
               <button
                 className="rounded-md bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-50"
-                disabled={running || (!prompt.trim() && !attachment)}
+                disabled={running || (!prompt.trim() && !attachment && picked.length === 0)}
                 type="submit"
               >
-                发送
+                {picked.length > 0 ? `发送（已选 ${picked.length} 项）` : '发送'}
               </button>
               <button
                 className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50 disabled:opacity-40"

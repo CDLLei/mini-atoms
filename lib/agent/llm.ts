@@ -11,12 +11,15 @@ import {
   isConfirmOption,
   isContinueOption,
   isExplicitSkip,
+  isRequirementClear,
+  isDetailedRequirement,
   applyFlowToIntent,
 } from './refine.ts';
 import {
   analyzeRequest,
   customClarifyReply,
   customFeatureQuestion,
+  customFeatureCovered,
   customPlanQuestion,
   customPlanBrief,
   customProceedFromDefaultScene,
@@ -469,6 +472,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
   const freeBuild = looksLikeFreeBuild(input);
   let customBrief: CustomBrief | null = null;
   let intent: Intent | null = null;
+  let autoClearKind: TemplateKind | null = null;
 
   // 1.1) 自由创作澄清流程的后续步骤：场景 → 功能 → 方案确认
   if (!opts.attachment && !isIteration && flow && flow.kind === 'custom') {
@@ -478,8 +482,19 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         customBrief = r.brief;
         yield step(r.stepText, 'Emma · 产品经理');
       } else {
-        // 「继续 / 好」推进下一步：场景取 AI 发散的第一个选项
-        const scene = isContinueOption(input) ? (flow.scenes?.[0] ?? '通用场景') : truncatePrompt(input, 60);
+        // 「继续 / 好」推进下一步：场景取 AI 发散的第一个选项；多选 / 自定义文本完整保留
+        const scene = isContinueOption(input) ? (flow.scenes?.[0] ?? '通用场景') : truncatePrompt(input, 160);
+        // 自适应：这一步回答里已经带上 ≥2 项功能重点 → 跳过功能步，直接给方案确认卡（2 步收口）
+        const covered = isContinueOption(input) ? null : customFeatureCovered(flow, input);
+        if (covered) {
+          const r = customPlanQuestion({ ...flow, scene }, covered);
+          yield step(
+            `需求澄清（2/2）：已确认场景「${scene}」，且已给出功能重点（${covered}）→ 跳过单独选功能，直接输出方案卡`,
+            'Emma · 产品经理',
+          );
+          yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
+          return;
+        }
         const r = customFeatureQuestion(flow, scene);
         yield step(`需求澄清（1/3）：已确认场景「${scene}」→ ${r.step}`, 'Emma · 产品经理');
         yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
@@ -494,7 +509,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         // 「继续 / 好」推进下一步：功能取 AI 发散的第一个选项
         const feature = isContinueOption(input)
           ? (flow.featureOptions?.[0] ?? '核心功能')
-          : truncatePrompt(input, 60);
+          : truncatePrompt(input, 200);
         const r = customPlanQuestion(flow, feature);
         yield step(`需求澄清（2/3）：已确认重点功能「${feature}」→ ${r.step}`, 'Emma · 产品经理');
         yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
@@ -535,48 +550,78 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
       if (!analysis) {
         // 模型不可用：命中模板沿用规则分类；游戏/工具类走自由创作澄清；其余回退原决策层
         if (ruleMatched && !freeBuild) {
-          const q = refineSceneQuestion(ruleBase.kind, input);
-          yield step(`AI 判断（规则回退）：按「${analysisTitle(ruleBase.kind)}」模板确认需求`, 'Emma · 产品经理');
-          yield { event: 'reply', data: { text: q.text, choices: q.choices, flow: q.flow } };
+          if (isRequirementClear(ruleBase.kind, input)) {
+            autoClearKind = ruleBase.kind;
+            yield step(
+              `AI 判断（规则回退）：需求已说清场景与多项功能重点 → 跳过澄清，直接按「${analysisTitle(ruleBase.kind)}」编码`,
+              'Emma · 产品经理',
+            );
+          } else {
+            const q = refineSceneQuestion(ruleBase.kind, input);
+            yield step(`AI 判断（规则回退）：按「${analysisTitle(ruleBase.kind)}」模板确认需求`, 'Emma · 产品经理');
+            yield { event: 'reply', data: { text: q.text, choices: q.choices, flow: q.flow } };
+            return;
+          }
+        } else if (freeBuild || looksLikeBuild(input)) {
+          if (isDetailedRequirement(input)) {
+            customBrief = { title: freeTitle(input), brief: input, addons: [], autoFill: [] };
+            yield step('AI 判断：需求描述已足够具体 → 跳过澄清，直接交由模型自由创作', 'Emma · 产品经理');
+          } else {
+            const r = customClarifyReply({ kind: 'custom' }, input, freeTitle(input));
+            yield step(r.stepText, 'Emma · 产品经理');
+            yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
+            return;
+          }
+        } else {
+          yield* relayClarify(opts, step);
           return;
         }
-        if (freeBuild || looksLikeBuild(input)) {
-          const r = customClarifyReply({ kind: 'custom' }, input, freeTitle(input));
-          yield step(r.stepText, 'Emma · 产品经理');
-          yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
-          return;
-        }
-        yield* relayClarify(opts, step);
-        return;
-      }
-      if (analysis.kind === 'none') {
+      } else if (analysis.kind === 'none') {
         // 模型把建站/做系统类需求误判成内容问答：按实际输入兜底改走自由创作澄清
         if (looksLikeBuild(input)) {
-          const r = customClarifyReply({ kind: 'custom' }, input, freeTitle(input));
+          if (isDetailedRequirement(input)) {
+            customBrief = { title: freeTitle(input), brief: input, addons: [], autoFill: [] };
+            yield step('AI 判断：需求描述已足够具体 → 跳过澄清，直接交由模型自由创作', 'Emma · 产品经理');
+          } else {
+            const r = customClarifyReply({ kind: 'custom' }, input, freeTitle(input));
+            yield step(r.stepText, 'Emma · 产品经理');
+            yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
+            return;
+          }
+        } else {
+          yield step('AI 判断：这是内容/知识类请求，不属于要做可交互应用 → 直接回答，不生成应用', 'Emma · 产品经理');
+          yield { event: 'reply', data: { text: qaReply(input).text } };
+          return;
+        }
+      } else if (analysis.kind === 'custom' || freeBuild) {
+        // 非固定模板需求：不套默认模板，按实际输入发散澄清选项后由模型从零创作
+        const title = analysis.title?.trim() || freeTitle(input);
+        if (isDetailedRequirement(input)) {
+          customBrief = { title, brief: input, addons: [], autoFill: [] };
+          yield step(`AI 判断：需求描述已足够具体 → 跳过澄清，直接自由创作「${title}」`, 'Emma · 产品经理');
+        } else {
+          const r = customClarifyReply({ ...analysis, kind: 'custom' }, input, title);
           yield step(r.stepText, 'Emma · 产品经理');
           yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
           return;
         }
-        yield step('AI 判断：这是内容/知识类请求，不属于要做可交互应用 → 直接回答，不生成应用', 'Emma · 产品经理');
-        yield { event: 'reply', data: { text: qaReply(input).text } };
+      } else if (isRequirementClear(analysis.kind as TemplateKind, input)) {
+        // 命中固定模板且需求已说清场景与 ≥3 项功能重点 → 不再多问，直接生成
+        autoClearKind = analysis.kind as TemplateKind;
+        yield step(
+          `AI 判断：${analysis.understanding || `需求「${truncatePrompt(input, 20)}」`} → 已说清场景与多项功能重点，跳过澄清直接按「${analysisTitle(autoClearKind)}」编码`,
+          'Emma · 产品经理',
+        );
+      } else {
+        // 命中固定模板：沿用澄清流程（场景 → 功能 → 方案确认；场景回答已带功能时会自动跳过第 2 步）
+        const q = refineSceneQuestion(analysis.kind as TemplateKind, input);
+        yield step(
+          `AI 判断：${analysis.understanding || `「${truncatePrompt(input, 20)}」契合「${analysisTitle(analysis.kind)}」模板`} → 进入需求确认（可多选 / 可直接写想法）`,
+          'Emma · 产品经理',
+        );
+        yield { event: 'reply', data: { text: q.text, choices: q.choices, flow: q.flow } };
         return;
       }
-      if (analysis.kind === 'custom' || freeBuild) {
-        // 非固定模板需求：不套默认模板，按实际输入发散澄清选项后由模型从零创作
-        const title = analysis.title?.trim() || freeTitle(input);
-        const r = customClarifyReply({ ...analysis, kind: 'custom' }, input, title);
-        yield step(r.stepText, 'Emma · 产品经理');
-        yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
-        return;
-      }
-      // 命中固定模板：沿用 3 步澄清（场景 → 功能 → 方案确认）
-      const q = refineSceneQuestion(analysis.kind as TemplateKind, input);
-      yield step(
-        `AI 判断：${analysis.understanding || `「${truncatePrompt(input, 20)}」契合「${analysisTitle(analysis.kind)}」模板`} → 进入 3 步需求确认`,
-        'Emma · 产品经理',
-      );
-      yield { event: 'reply', data: { text: q.text, choices: q.choices, flow: q.flow } };
-      return;
     }
   }
 
@@ -588,7 +633,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
 
   // 2) 确定本轮要生成的需求规格：澄清确认 / 迭代修改 / 显式跳过
   if (flow && flow.kind !== 'custom' && flow.step === 'plan') {
-    const extra = isDefaultOption(input) || isConfirmOption(input) ? '' : truncatePrompt(input, 60);
+    const extra = isDefaultOption(input) || isConfirmOption(input) ? '' : truncatePrompt(input, 200);
     const parsed = extractSpec(flow.kind, [flow.scene ?? '', flow.feature ?? '', extra].join(' '));
     const features = uniq(flow.features ?? [], parsed.features);
     const addons = uniq(flow.addons ?? [], parsed.addons);
@@ -602,7 +647,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     );
     const active = specLabels(flow.kind, [...features, ...addons]);
     yield step(
-      `需求澄清（3/3）：方案确认 → 场景「${flow.scene ?? '默认'}」+ 功能「${flow.feature ?? '模板默认'}」${extra ? ` + 增强「${extra}」` : ''}` +
+      `需求澄清（${flow.feature ? '3/3' : '2/2'}）：方案确认 → 场景「${flow.scene ?? '默认'}」+ 功能「${flow.feature || '模板默认'}」${extra ? ` + 增强「${extra}」` : ''}` +
         `${active.length ? `；将实现：${active.join('、')}` : ''}，进入编码`,
       'Emma · 产品经理',
     );
@@ -646,7 +691,11 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
       `理解修改反馈「${truncatePrompt(input, 40)}」→ 基于 v${existing.index ?? 1} 增量新增：${added.join('、')}，其余功能保留`,
     );
   } else if (customBrief) {
-    // 已由自由创作澄清流程汇总（含选择「直接按默认生成」）
+    // 已由自由创作澄清流程汇总（含选择「直接按默认生成」/ 需求已足够具体的自适应跳过）
+  } else if (autoClearKind) {
+    // 需求已足够明确：跳过澄清，直接按已判定的模板 + 抽取到的功能规格编码
+    const base = buildIntent(autoClearKind, input);
+    intent = applySpec(base, extractSpec(autoClearKind, input));
   } else if (!flow && isExplicitSkip(input)) {
     if (ruleMatched && !freeBuild) {
       const base = analyzeIntent(input);

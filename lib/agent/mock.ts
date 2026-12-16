@@ -21,6 +21,7 @@ import {
   isConfirmOption,
   isContinueOption,
   isExplicitSkip,
+  isRequirementClear,
   refineSceneQuestion,
   refineFeatureQuestion,
   refinePlanQuestion,
@@ -264,15 +265,28 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
         yield step('需求澄清（1/3）：选择「直接按默认生成」，跳过场景、功能与方案确认', PM_ROLE);
         await sleep(delay, signal);
       } else {
-        // 「继续 / 好」推进下一步：场景取模板推荐的第一个
+        // 「继续 / 好」推进下一步：场景取模板推荐的第一个；多选或自定义文本完整保留
         const scene = isContinueOption(input)
           ? (REFINE[flow.kind].scenes[0] ?? '通用场景')
-          : truncatePrompt(input, 40);
+          : truncatePrompt(input, 160);
         const parsed = extractSpec(flow.kind, input);
         const features = uniqIds(flow.features ?? [], parsed.features);
         const addons = uniqIds(flow.addons ?? [], parsed.addons);
         assertAlive(signal);
         const got = specLabels(flow.kind, [...features, ...addons]);
+        // 自适应：场景回答里已经给出 ≥2 项功能重点时，跳过单独选功能，直接给方案确认（2 步收口）
+        if (features.length >= 2) {
+          const featLabels2 = specLabels(flow.kind, features, 'features');
+          const addonLabels2 = specLabels(flow.kind, addons, 'addons');
+          yield step(
+            `需求澄清（2/2）：AI 判定「${kindTitle}」→ 场景确认为「${scene}」，已给出功能重点（${featLabels2.join('、')}${addonLabels2.length ? `；增强：${addonLabels2.join('、')}` : ''}）→ 跳过单独选功能，直接输出方案卡`,
+            PM_ROLE,
+          );
+          await sleep(delay, signal);
+          assertAlive(signal);
+          yield { event: 'reply', data: refinePlanQuestion(flow.kind, scene, '', { features, addons }) };
+          return;
+        }
         yield step(
           `需求澄清（1/3）：AI 判定「${kindTitle}」→ 场景确认为「${scene}」${got.length ? `，同步记下${got.join('、')}` : ''}，继续发散功能要素`,
           PM_ROLE,
@@ -297,7 +311,7 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
         // 「继续 / 好」推进下一步：功能取模板推荐的第一项
         const feature = isContinueOption(input)
           ? (REFINE[flow.kind].features[0] ?? '核心功能')
-          : truncatePrompt(input, 60);
+          : truncatePrompt(input, 200);
         const parsed = extractSpec(flow.kind, input);
         const features = uniqIds(flow.features ?? [], parsed.features);
         const addons = uniqIds(flow.addons ?? [], parsed.addons);
@@ -318,7 +332,7 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
     } else {
       const scene = flow.scene;
       const feature = flow.feature;
-      const extra = isDefaultOption(input) || isConfirmOption(input) ? '' : truncatePrompt(input, 60);
+      const extra = isDefaultOption(input) || isConfirmOption(input) ? '' : truncatePrompt(input, 200);
       const parsed = extractSpec(flow.kind, [scene ?? '', feature ?? '', extra].filter(Boolean).join(' '));
       const features = uniqIds(flow.features ?? [], parsed.features);
       const addons = uniqIds(flow.addons ?? [], parsed.addons);
@@ -336,7 +350,7 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
         `${extra ? ` + 增强「${extra}」` : ''}${activeLabels.length ? `；实际启用：${activeLabels.join('、')}` : ''}`;
       assertAlive(signal);
       yield step(
-        `需求澄清（3/3）：方案确认 → 场景「${scene ?? '默认'}」+ 功能「${feature ?? '模板默认'}」${extra ? ` + 增强「${extra}」` : ''}，进入编码`,
+        `需求澄清（${feature ? '3/3' : '2/2'}）：方案确认 → 场景「${scene ?? '默认'}」+ 功能「${feature || '模板默认'}」${extra ? ` + 增强「${extra}」` : ''}，进入编码`,
         PM_ROLE,
       );
       await sleep(delay, signal);
@@ -360,8 +374,22 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
     return;
   }
 
-  // 命中模板后默认先交互澄清（AI 判断 → 功能发散 → 方案确认），不带附件、没显式说「直接生成」就不直接开写
-  if (!flowIntent && !iterIntent && !attachment && !isExplicitSkip(input)) {
+  // 自适应：需求里已写清 ≥3 项功能重点（或 2 功能 + 增强）→ 不再多问，直接生成
+  if (
+    !flowIntent &&
+    !iterIntent &&
+    !attachment &&
+    !isExplicitSkip(input) &&
+    isRequirementClear(base.kind, input)
+  ) {
+    assertAlive(signal);
+    yield step(
+      `AI 判断：需求「${input}」已说清场景与多项功能重点 → 判定为「${base.title}」，跳过 3 步澄清直接编码`,
+      PM_ROLE,
+    );
+    await sleep(delay, signal);
+  } else if (!flowIntent && !iterIntent && !attachment && !isExplicitSkip(input)) {
+    // 命中模板后默认先交互澄清（AI 判断 → 功能发散 → 方案确认），不带附件、没显式说「直接生成」就不直接开写
     assertAlive(signal);
     yield step(
       `AI 判断：需求「${input}」命中关键词「${base.keywords.join('、')}」→ 判定为「${base.title}」；场景、功能重点与方案还没说清 → 先做 3 步澄清（AI 判断 → 功能发散 → 方案确认），不直接开写`,

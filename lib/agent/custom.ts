@@ -166,7 +166,7 @@ export function customClarifyReply(
   const text = [
     `【AI 分析】从你的需求「${truncatePrompt(input, 28)}」看，${understanding}；这次不套固定模板，按「${title}」由模型从零设计实现。`,
     `【发散建议】先确认 3 个关键点：使用场景、功能重点、交付方案；你没提到的部分我会主动补全（${autoFill.join('、')}）。`,
-    `第 1/3 步：${sceneQ}点一个最接近的，或直接说你的想法；想跳过确认直接出成品，选「${DEFAULT_OPTION}」。`,
+    `第 1/3 步：${sceneQ}可点选多个（也可只选一个），或直接说你的想法；想跳过确认直接出成品，选「${DEFAULT_OPTION}」。`,
   ].join('\n');
   return {
     text,
@@ -184,7 +184,7 @@ export function customClarifyReply(
       addonOptions,
       autoFill,
     },
-    stepText: `AI 分析：判断这不是固定模板需求 → 自由创作「${title}」，进入 3 步需求确认`,
+    stepText: `AI 分析：判断这不是固定模板需求 → 自由创作「${title}」，进入需求确认（可多选 / 可直接写想法）`,
   };
 }
 
@@ -199,7 +199,7 @@ export function customFeatureQuestion(
   const text = [
     `【AI 判断】场景已记下「${scene}」——「${title}」在这个场景下，先把核心流程做顺，再补细节体验。`,
     `【主动补充】你没提到的部分按常见做法补上：${autoFill.join('、')}。`,
-    `第 2/3 步：${flow.featureQ || FALLBACK.featureQ}点一个最接近的，或直接说你的要求；选「${DEFAULT_OPTION}」直接生成。`,
+    `第 2/3 步：${flow.featureQ || FALLBACK.featureQ}可多选（也可只选一个），或直接说你的要求；选「${DEFAULT_OPTION}」直接生成。`,
   ].join('\n');
   return {
     text,
@@ -225,7 +225,7 @@ export function customPlanQuestion(
     `· 重点功能：${feature}`,
     `· AI 主动补全：${autoFill.join('、')}`,
     `· 本次先不做（想加就点一下）：${addonOptions.join(' / ')}`,
-    `点「${CONFIRM_OPTION}」确认后我就开始生成；也可以点一个想加的增强项，或直接说别的想法。`,
+    `点「${CONFIRM_OPTION}」确认后我就开始生成；也可以多选想加的增强项，或直接说别的想法。`,
   ];
   return {
     text: lines.join('\n'),
@@ -233,6 +233,14 @@ export function customPlanQuestion(
     flow: { ...flow, step: 'plan', feature },
     step: '输出方案确认卡（场景 + 重点功能 + 主动补全 + 可选增强）',
   };
+}
+
+/** 场景/功能回答里是否已说清 ≥2 项功能重点（多选或自由输入均可）：是则可跳过功能步直接出方案卡 */
+export function customFeatureCovered(flow: FlowState, input: string): string | null {
+  const options = flow.featureOptions ?? [];
+  const matched = options.filter((o) => input.includes(o));
+  if (matched.length >= 2) return matched.join('、');
+  return null;
 }
 
 function makeBrief(flow: FlowState, over: Partial<CustomBrief>): CustomBrief {
@@ -268,7 +276,7 @@ export function customProceedFromDefaultFeature(flow: FlowState): { brief: Custo
 
 /** 方案步：确认 / 点增强项 / 补充想法 → 汇总最终需求 */
 export function customPlanBrief(flow: FlowState, input: string): { brief: CustomBrief; stepText: string } {
-  const extra = isDefaultOption(input) || isConfirmOption(input) ? '' : truncatePrompt(input, 60);
+  const extra = isDefaultOption(input) || isConfirmOption(input) ? '' : truncatePrompt(input, 200);
   const addons = Array.from(new Set([...(flow.addons ?? []), ...(extra ? [extra] : [])]));
   const b = makeBrief(flow, { addons });
   const parts = [

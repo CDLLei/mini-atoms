@@ -136,8 +136,8 @@ export function normalizeFlow(raw: unknown): FlowState | undefined {
   if (typeof o.kind !== 'string' || (!isCustom && !KINDS.includes(o.kind as TemplateKind))) return undefined;
   const step = o.step === 'scene' || o.step === 'features' || o.step === 'plan' ? o.step : null;
   if (!step) return undefined;
-  const scene = typeof o.scene === 'string' ? truncatePrompt(o.scene, 60) : '';
-  const feature = typeof o.feature === 'string' ? truncatePrompt(o.feature, 60) : '';
+  const scene = typeof o.scene === 'string' ? truncatePrompt(o.scene, 160) : '';
+  const feature = typeof o.feature === 'string' ? truncatePrompt(o.feature, 160) : '';
   if (isCustom) {
     const title = typeof o.title === 'string' ? truncatePrompt(o.title, 24) : '';
     const brief = typeof o.brief === 'string' ? truncatePrompt(o.brief, 400) : '';
@@ -148,7 +148,7 @@ export function normalizeFlow(raw: unknown): FlowState | undefined {
     const featureOptions = cleanLabels(o.featureOptions, 6, 40);
     const addonOptions = cleanLabels(o.addonOptions, 6, 40);
     const autoFill = cleanLabels(o.autoFill, 6, 40);
-    const addons = cleanLabels(o.addons, 6, 60);
+    const addons = cleanLabels(o.addons, 8, 200);
     return {
       kind: 'custom',
       step,
@@ -207,6 +207,20 @@ export function isExplicitSkip(raw: string): boolean {
   return SKIP_RE.test(raw.trim());
 }
 
+/** 需求已足够明确到可以跳过澄清：模板需求里已点明至少 3 项功能（或 2 功能 + 1 增强） */
+export function isRequirementClear(kind: TemplateKind, rawPrompt: string): boolean {
+  const parsed = extractSpec(kind, rawPrompt ?? '');
+  return parsed.features.length >= 3 || (parsed.features.length >= 2 && parsed.addons.length >= 1);
+}
+
+/** 自由创作类需求是否已写得很细（足够长 + 多个子句）：满足则跳过多步澄清直接生成 */
+export function isDetailedRequirement(rawPrompt: string): boolean {
+  const t = (rawPrompt ?? '').trim();
+  if (t.length < 32) return false;
+  const clauses = t.split(/[，,。；;、\n]/).map((s) => s.trim()).filter((s) => s.length >= 2);
+  return clauses.length >= 4;
+}
+
 function titleOf(kind: TemplateKind): string {
   return TITLE[kind];
 }
@@ -241,11 +255,11 @@ export function refineSceneQuestion(
     `【AI 判断】${quote ? `从你的需求${quote}看，` : ''}${spec.understand}；这次按「${titleOf(kind)}」来做。`,
   ];
   if (got.length) {
-    lines.push(`【已从需求提取】${got.join('、')}，已记入本次方案，不会丢；还没说清的部分我继续问，也可以直接用自己的话一次说全。`);
+    lines.push(`【已从需求提取】${got.join('、')}，已记入本次方案，不会丢；还没说清的部分我继续问，也可以多选或直接用自己的话一次说全。`);
   } else {
     lines.push(`【发散建议】先确认几个关键点：场景（给谁用）、功能重点、交付方案。你还没提供：${missing}。`);
   }
-  lines.push(`第 1/3 步：${spec.sceneQ}点一个最接近的，或直接说你的想法；想跳过确认直接出成品，选「${DEFAULT_OPTION}」。`);
+  lines.push(`第 1/3 步：${spec.sceneQ}可点选多个（也可只选一个），或直接说你的想法；想跳过确认直接出成品，选「${DEFAULT_OPTION}」。`);
   return {
     text: lines.join('\n'),
     choices: [...spec.scenes, DEFAULT_OPTION],
@@ -275,7 +289,7 @@ export function refineFeatureQuestion(
   }
   lines.push(
     `【主动补充】你没提到的部分按常见做法补上：${spec.autoFill.join('、')}；还可以再定功能重点和增强项。`,
-    `第 2/3 步：这份「${title}」重点要哪些功能？点一个最接近的，或直接说你的要求；选「${DEFAULT_OPTION}」直接生成。`,
+    `第 2/3 步：这份「${title}」重点要哪些功能？可多选（也可只选一个），或直接说你的要求；选「${DEFAULT_OPTION}」直接生成。`,
   );
   return {
     text: lines.join('\n'),
@@ -309,8 +323,8 @@ export function refinePlanQuestion(
   ];
   if (addonLabels.length) lines.push(`· 已加增强：${addonLabels.join(' / ')}`);
   lines.push(
-    `· 本次先不做（想加就点一下）：${remainAddons.join(' / ') || '暂无'}`,
-    `点「${CONFIRM_OPTION}」确认后我就开始生成；也可以点一个想加的增强项，或直接说别的想法。`,
+    `· 本次先不做（想加就点一下，可多选）：${remainAddons.join(' / ') || '暂无'}`,
+    `点「${CONFIRM_OPTION}」确认后我就开始生成；也可以多选想加的增强项，或直接说别的想法。`,
   );
   return {
     text: lines.join('\n'),
@@ -336,9 +350,9 @@ export function applyFlowToIntent(
   opts?: { features?: string[]; addons?: string[] },
 ): Intent {
   const base = buildIntent(kind, rawPrompt);
-  const s = scene && !isDefaultOption(scene) ? truncatePrompt(scene, 30) : '';
-  const f = feature && !isDefaultOption(feature) ? truncatePrompt(feature, 30) : '';
-  const e = extra && !isDefaultOption(extra) && !isConfirmOption(extra) ? truncatePrompt(extra, 30) : '';
+  const s = scene && !isDefaultOption(scene) ? truncatePrompt(scene, 120) : '';
+  const f = feature && !isDefaultOption(feature) ? truncatePrompt(feature, 120) : '';
+  const e = extra && !isDefaultOption(extra) && !isConfirmOption(extra) ? truncatePrompt(extra, 160) : '';
   const parts = [s, f, e].filter(Boolean);
   const parsed = extractSpec(kind, [rawPrompt, s, f, e].filter(Boolean).join(' '));
   const features = Array.from(new Set([...(opts?.features ?? []), ...parsed.features]));
