@@ -67,6 +67,7 @@ export {
   normalizeFlow,
   isDefaultOption,
   isConfirmOption,
+  isContinueOption,
   isExplicitSkip,
   refineSceneQuestion,
   refineFeatureQuestion,

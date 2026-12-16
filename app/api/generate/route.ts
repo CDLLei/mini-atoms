@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { buildStorageKey, generate, getProviderName, normalizeAttachment, normalizeFlow, selfCheck } from '@/lib/agent';
+import { buildStorageKey, generate, getProviderName, isContinueOption, normalizeAttachment, normalizeFlow, selfCheck } from '@/lib/agent';
 import { addMessage, addVersion, getProject } from '@/lib/store';
 import type { VersionMeta } from '@/lib/store';
 import { encodeSSE, SSE_HEADERS } from '@/lib/sse';
@@ -38,6 +38,19 @@ export async function POST(request: Request) {
 
   const lastUser = [...detail.messages].reverse().find((m) => m.role === 'user');
   if (lastUser?.content !== prompt) await addMessage(projectId, 'user', prompt);
+
+  const reqFlow = normalizeFlow(body.flow);
+  // 没有澄清流程状态时只发来「继续 / 好的」：回退到本项目最近一条实质需求，避免被当成无上下文问答
+  let effectivePrompt = prompt;
+  if (!reqFlow && isContinueOption(prompt)) {
+    const prev = [...detail.messages]
+      .reverse()
+      .find((m) => m.role === 'user' && m.content.trim() && !isContinueOption(m.content));
+    if (prev?.content.trim()) effectivePrompt = prev.content.trim();
+    else if (detail.project.title.trim() && !isContinueOption(detail.project.title)) {
+      effectivePrompt = detail.project.title.trim();
+    }
+  }
 
   const provider = getProviderName();
   // 当前版本的规格上下文：有已生成版本且不是澄清流程时，允许用户用「不对呀，没有时间呀」直接迭代修改
@@ -84,11 +97,11 @@ export async function POST(request: Request) {
       try {
         for await (const ev of generate({
           projectId,
-          prompt,
+          prompt: effectivePrompt,
           signal: request.signal,
           mode,
           attachment: attachment ?? undefined,
-          flow: normalizeFlow(body.flow),
+          flow: reqFlow,
           existing,
         })) {
           // 大模型流式回复片段：直接透传，不落库；完整文本随最终 reply 事件落一条 assistant 消息
@@ -117,7 +130,7 @@ export async function POST(request: Request) {
           };
           const saved = await addVersion(projectId, {
             code: ev.data.code,
-            prompt,
+            prompt: effectivePrompt,
             engine: provider,
             ok: finalCheck.ok,
             meta,

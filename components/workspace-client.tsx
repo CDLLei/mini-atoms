@@ -543,7 +543,6 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
           } else if (frame.event === 'error') {
             const d = frame.data as { message?: string };
             completed = true;
-            persistFlow(null);
             setError(String(d.message ?? '生成失败'));
             pushLog(`生成失败：${d.message ?? '未知错误'}`, 'error');
           }
@@ -552,7 +551,6 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
       if (!completed && !ac.signal.aborted) setError('连接意外结束，未收到完成事件');
     } catch (err) {
       const e = err as Error;
-      persistFlow(null);
       if (e.name === 'AbortError') {
         pushLog('已停止生成，未保存版本', 'info');
       } else {
