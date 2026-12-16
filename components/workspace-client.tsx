@@ -542,6 +542,7 @@ export default function WorkspaceClient({ project, versions: initialVersions, me
             }
           } else if (frame.event === 'error') {
             const d = frame.data as { message?: string };
+            completed = true;
             persistFlow(null);
             setError(String(d.message ?? '生成失败'));
             pushLog(`生成失败：${d.message ?? '未知错误'}`, 'error');

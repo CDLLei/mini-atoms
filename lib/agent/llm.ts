@@ -9,6 +9,7 @@ import {
   refineSceneQuestion,
   isDefaultOption,
   isConfirmOption,
+  isContinueOption,
   isExplicitSkip,
   applyFlowToIntent,
 } from './refine.ts';
@@ -448,7 +449,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
     return;
   }
 
-  if (input.length < 3) {
+  if (input.length < 3 && !isContinueOption(input)) {
     yield {
       event: 'error',
       data: { stage: 'analyze', message: '需求描述太短，请至少输入 3 个字', retryable: true },
@@ -477,7 +478,8 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         customBrief = r.brief;
         yield step(r.stepText, 'Emma · 产品经理');
       } else {
-        const scene = truncatePrompt(input, 60);
+        // 「继续 / 好」推进下一步：场景取 AI 发散的第一个选项
+        const scene = isContinueOption(input) ? (flow.scenes?.[0] ?? '通用场景') : truncatePrompt(input, 60);
         const r = customFeatureQuestion(flow, scene);
         yield step(`需求澄清（1/3）：已确认场景「${scene}」→ ${r.step}`, 'Emma · 产品经理');
         yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };
@@ -489,7 +491,10 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         customBrief = r.brief;
         yield step(r.stepText, 'Emma · 产品经理');
       } else {
-        const feature = truncatePrompt(input, 60);
+        // 「继续 / 好」推进下一步：功能取 AI 发散的第一个选项
+        const feature = isContinueOption(input)
+          ? (flow.featureOptions?.[0] ?? '核心功能')
+          : truncatePrompt(input, 60);
         const r = customPlanQuestion(flow, feature);
         yield step(`需求澄清（2/3）：已确认重点功能「${feature}」→ ${r.step}`, 'Emma · 产品经理');
         yield { event: 'reply', data: { text: r.text, choices: r.choices, flow: r.flow } };

@@ -15,9 +15,11 @@ import {
   CLARIFY_CHOICES,
 } from './converse.ts';
 import {
+  REFINE,
   normalizeFlow,
   isDefaultOption,
   isConfirmOption,
+  isContinueOption,
   isExplicitSkip,
   refineSceneQuestion,
   refineFeatureQuestion,
@@ -147,7 +149,7 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
     return;
   }
 
-  if (input.length < 3) {
+  if (input.length < 3 && !isContinueOption(input)) {
     yield {
       event: 'error',
       data: { stage: 'analyze', message: '需求描述太短，请至少输入 3 个字', retryable: true },
@@ -262,7 +264,10 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
         yield step('需求澄清（1/3）：选择「直接按默认生成」，跳过场景、功能与方案确认', PM_ROLE);
         await sleep(delay, signal);
       } else {
-        const scene = truncatePrompt(input, 40);
+        // 「继续 / 好」推进下一步：场景取模板推荐的第一个
+        const scene = isContinueOption(input)
+          ? (REFINE[flow.kind].scenes[0] ?? '通用场景')
+          : truncatePrompt(input, 40);
         const parsed = extractSpec(flow.kind, input);
         const features = uniqIds(flow.features ?? [], parsed.features);
         const addons = uniqIds(flow.addons ?? [], parsed.addons);
@@ -289,7 +294,10 @@ export async function* generateMock(opts: GenerateMockOptions): AsyncGenerator<M
         yield step(`需求澄清（2/3）：选择「直接按默认生成」，保留场景「${scene ?? '默认'}」并跳过方案确认`, PM_ROLE);
         await sleep(delay, signal);
       } else {
-        const feature = truncatePrompt(input, 60);
+        // 「继续 / 好」推进下一步：功能取模板推荐的第一项
+        const feature = isContinueOption(input)
+          ? (REFINE[flow.kind].features[0] ?? '核心功能')
+          : truncatePrompt(input, 60);
         const parsed = extractSpec(flow.kind, input);
         const features = uniqIds(flow.features ?? [], parsed.features);
         const addons = uniqIds(flow.addons ?? [], parsed.addons);

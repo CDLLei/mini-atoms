@@ -183,13 +183,21 @@ const DEFAULT_RE =
   /^(直接按默认(生成)?|按默认(生成)?|直接生成|直接做|直接开始|不用问|不用确认|跳过|都行|随便)$/i;
 const CONFIRM_RE =
   /^(确认(需求)?(，|,)?(开始)?(生成|编码)?|开始生成|开始编码|就按这个来|按这个来|没问题)$/i;
+// 用户只回「继续 / 好 / 下一步」等短确认语：推进到下一步（或按默认值继续），不再按「输入太短」拒绝
+const CONTINUE_RE =
+  /^(继续|继续(吧|生成|做|下一步|推进)?|接着|下一步|下一步吧|开始|开始吧|开始做|好|好的|好吧|可以|行|嗯|嗯嗯|ok|okay)$/i;
 
 export function isDefaultOption(raw: string): boolean {
   return DEFAULT_RE.test(raw.trim());
 }
 
+export function isContinueOption(raw: string): boolean {
+  return CONTINUE_RE.test(raw.trim().replace(/[。.!！~～\s]+$/g, ''));
+}
+
 export function isConfirmOption(raw: string): boolean {
-  return CONFIRM_RE.test(raw.trim().replace(/[。.!！~～\s]+$/g, ''));
+  const t = raw.trim().replace(/[。.!！~～\s]+$/g, '');
+  return CONFIRM_RE.test(t) || CONTINUE_RE.test(t);
 }
 
 const SKIP_RE = /(直接生成|不用问|不用确认|不用澄清|跳过澄清|按默认|直接开始|直接做)/;
