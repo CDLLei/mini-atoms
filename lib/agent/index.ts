@@ -96,15 +96,24 @@ export async function* generate(opts: GenerateOptions): AsyncGenerator<AgentEven
         },
       };
       const backendExisting = opts.existing?.kind === 'backend';
-      if (decision.action === 'backend' || (backendExisting && decision.action === 'modify')) {
+      // 已有后端项目上的修改 / 纠偏 / 重新描述（modify、backend，乃至模型误判的 build）一律留在后端链路重建，不降级成纯前端
+      if (backendExisting && (decision.action === 'modify' || decision.action === 'backend' || decision.action === 'build')) {
         const recipe = recipeOf(decision.recipe || opts.existing?.recipe);
         return yield* generateBackend(opts, recipe, {
-          ...(decision.action === 'backend' ? { rebuild: true, ...(decision.recipe ? { recipe: decision.recipe } : {}) } : { rebuild: false }),
+          rebuild: true,
+          recipe: recipe.id,
+          requirement: opts.prompt,
         });
       }
-      // 已有后端项目上要求做别的前端应用：忽略后端版本，按全新需求生成
-      const llmOpts = decision.action === 'build' && backendExisting ? { ...opts, existing: undefined } : opts;
-      return yield* generateLlm({ ...llmOpts, route: decision });
+      if (decision.action === 'backend') {
+        const recipe = recipeOf(decision.recipe);
+        return yield* generateBackend(opts, recipe, {
+          rebuild: true,
+          recipe: recipe.id,
+          requirement: opts.prompt,
+        });
+      }
+      return yield* generateLlm({ ...opts, route: decision });
     }
   }
 

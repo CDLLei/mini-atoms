@@ -65,7 +65,8 @@ const ROUTER_SYSTEM = [
   '  若用户在流程中明确放弃或抛出一个全新需求（如「算了，换成一个商城网站」），不要选 flow_answer，改选 build。',
   '- "build"：要求做一个新的可运行应用 / 网页 / 小游戏 / 小工具 / 系统 / 平台（含「帮我创建商城网站」这类宽泛或具体的说法），或要求重新做一个别的东西。',
   '- "modify"：上下文里有当前已有版本（existing），用户要求对现有应用增删改 / 优化 / 修复 / 调整样式文案（如「加上导出 CSV」「按钮点不动修一下」「标题改成我的工作台」）。',
-  '- "backend"：用户要做带真实后端服务的「运维巡检平台 / 漏洞巡检平台」（Node + Express + SQLite 多文件、可导出运行）。recipe 取 "ops"（主机/服务器/服务运维巡检）或 "vuln"（漏洞/漏扫/安全扫描/弱口令/渗透检测/风险评估）。换种说法如「主机巡检后台」「安全漏洞扫描系统」也要识别为 backend；普通前端小工具不要选 backend。',
+  '- "backend"：用户要做带真实后端服务的「运维巡检平台 / 漏洞巡检平台 / 服务器安全巡检平台」（Node + Express + SQLite 多文件、可导出运行）。recipe 取 "ops"（主机/服务器/服务运维巡检）或 "vuln"（漏洞/漏扫/安全扫描/弱口令/渗透检测/风险评估/服务器安全巡检/主机基线检查）。只要巡检对象是服务器/主机本身、或提到 SSH 连接服务器执行命令查看服务器情况，都归 backend；换种说法如「主机巡检后台」「安全漏洞扫描系统」「做一个安全巡检平台，针对服务器」也要识别为 backend；普通前端小工具不要选 backend。',
+  '- 已有版本（existing）类型是 backend 时：用户后续的纠偏、质疑、补充、改对象/改采集方式/改字段都属于 modify（不是 build），并且必须填 recipe（漏洞/安全/基线/漏扫→vuln，运维/巡检/监控→ops；拿不准沿用 existing 的 recipe）。典型说法：「不对，你的资产怎么都是域名链接呢，我需要扫服务器里面的」「还是针对接口，我需要针对服务器的，扫描是连接服务器，执行命令查看服务器情况」「是做漏洞巡检，但是是针对服务器的」——这些全部是 modify，绝不能判成 build + custom 去生成纯前端页面。',
   '',
   'kind（action=build 或 modify 时填）：',
   '- "todo" 待办/任务清单/打卡计划；"notes" 笔记/便签/日记；"kanban" 任务看板/拖拽卡片列；"form" 报名表/问卷/信息收集；"dashboard" 数据统计/图表/仪表盘；"slides" PPT/幻灯片/演示文稿；',
@@ -141,7 +142,7 @@ function parseDecision(raw: string | null): RouteDecision | null {
     const k = String(o.kind ?? '').trim().toLowerCase() as TemplateKind | 'custom';
     if (KINDS.includes(k)) reward.kind = k;
   }
-  if (action === 'backend') {
+  if (action === 'backend' || action === 'modify') {
     const r = String(o.recipe ?? '').trim().toLowerCase();
     if (r === 'vuln' || r === 'ops') reward.recipe = r;
   }
@@ -192,9 +193,14 @@ export async function routeIntent(ctx: RouteContext): Promise<RouteDecision | nu
   if (!decision) return null;
 
   // 一致性修正：无流程却判 flow_answer → 交回规则兜底；无已有版本却判 modify → 视为新建；有流程但判 build/modify → 视为放弃流程
+  const inferRecipe = (): 'ops' | 'vuln' => {
+    const text = `${ctx.prompt}\n${ctx.history?.map((h) => h.content).join('\n') ?? ''}`;
+    if (/(漏洞|漏扫|安全扫描|安全巡检|基线|弱口令|渗透|风险评估)/.test(text)) return 'vuln';
+    if (/(运维|巡检|监控|服务器|主机)/.test(text)) return 'ops';
+    return ctx.existing?.recipe === 'vuln' ? 'vuln' : 'ops';
+  };
   if (decision.action === 'backend' && !decision.recipe) {
-    const r = ctx.existing?.recipe === 'vuln' ? 'vuln' : 'ops';
-    decision.recipe = r;
+    decision.recipe = inferRecipe();
   }
   if (decision.action === 'flow_answer' && !ctx.flow) return null;
   if (decision.action === 'modify') {
@@ -206,6 +212,27 @@ export async function routeIntent(ctx: RouteContext): Promise<RouteDecision | nu
       else if (ctx.existing.kind === 'backend') delete decision.kind;
       else if (KINDS.includes(ctx.existing.kind as TemplateKind)) decision.kind = ctx.existing.kind as TemplateKind;
     }
+  }
+  // 后端语境保护：已有后端项目上的纠偏 / 重新描述一律留在后端链路（modify），不允许降级成纯前端 build
+  const backendExisting = ctx.existing?.kind === 'backend';
+  if (backendExisting && (decision.action === 'build' || decision.action === 'modify' || decision.action === 'backend')) {
+    if (decision.action === 'build') {
+      decision.action = 'modify';
+      delete decision.kind;
+    }
+    decision.recipe = decision.recipe ?? inferRecipe();
+    return decision;
+  }
+  // 首次描述就是服务器 / 主机巡检、漏洞巡检类平台，但模型误判成普通前端 custom：拉回后端链路
+  if (
+    decision.action === 'build' &&
+    decision.kind === 'custom' &&
+    /(巡检|漏扫|漏洞扫描|安全扫描|渗透|基线检查)/.test(ctx.prompt) &&
+    /(服务器|主机|SSH|远程|运维|漏洞|安全)/.test(ctx.prompt)
+  ) {
+    decision.action = 'backend';
+    decision.recipe = decision.recipe ?? inferRecipe();
+    delete decision.kind;
   }
   return decision;
 }

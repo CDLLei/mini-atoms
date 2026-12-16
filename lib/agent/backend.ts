@@ -17,8 +17,8 @@ import { looksLikeModification } from './spec.ts';
 
 const RECIPES: BackendRecipe[] = [RECIPE_OPS, RECIPE_VULN];
 
-const VULN_RE = /(漏洞|漏扫|安全扫描|漏洞扫描|弱口令|渗透测试|风险评估)/;
-const OPS_RE = /(运维|巡检|主机监控|服务器监控|服务巡检|主机巡检)/;
+const VULN_RE = /(漏洞|漏扫|安全扫描|漏洞扫描|弱口令|渗透测试|风险评估|安全巡检|安全基线|主机安全)/;
+const OPS_RE = /(运维|巡检|主机监控|服务器监控|服务巡检|主机巡检|服务器.{0,6}巡检|巡检.{0,6}服务器)/;
 const BUILD_RE = /(做|创建|生成|搭建|开发|实现|写|弄|搞|建|来一?个)/;
 
 const ROLE_LEAD = 'Mike · Team Leader';
@@ -107,7 +107,7 @@ export function buildBackendProject(recipe: BackendRecipe): { html: string; file
 export async function* generateBackend(
   opts: GenerateOptions,
   recipe: BackendRecipe,
-  override?: { rebuild?: boolean; recipe?: string },
+  override?: { rebuild?: boolean; recipe?: string; requirement?: string },
 ): AsyncGenerator<AgentEvent, void, unknown> {
   const { signal, prompt } = opts;
   const mode = opts.mode === 'engineer' ? 'engineer' : 'team';
@@ -123,42 +123,58 @@ export async function* generateBackend(
   });
 
   const ex = opts.existing;
+  let modificationNote = '';
   if (ex && ex.kind === 'backend') {
-    // 已有后端版本的后续消息：仅当明确重新描述完整后端需求时才生成新版本，否则如实说明限制
+    // 已有后端版本的后续消息：默认按修改意见重新生成新版本（保留既有 recipe 并可切换）
     const fresh = detectBackendRecipe(prompt);
     const rebuild =
       override?.rebuild !== undefined
         ? override.rebuild
-        : !!fresh && !looksLikeModification(prompt) && !classifyChat(prompt);
+        : !classifyChat(prompt) && !classifyQuestion(prompt);
     if (!rebuild) {
       const title = ex.title || (recipeById(ex.recipe) ?? RECIPE_OPS).appTitle;
       assertAlive(signal);
-      yield step(`收到消息：当前项目是「${title}」后端项目，后端模板暂不支持对话式增量改写`, LEAD);
+      yield step(`收到消息：当前项目是「${title}」后端项目，这条消息更像咨询而不是修改需求`, LEAD);
       await sleep(delay, signal);
       assertAlive(signal);
       yield {
         event: 'reply',
         data: {
           text:
-            `当前项目是「${title}」（Node + Express + SQLite 多文件后端项目），目前不支持对话式增量改写。` +
-            '你可以重新描述一个完整的后端需求生成新版本（例如「做一个漏洞巡检平台，包含资产管理和扫描任务」），' +
-            '或者导出项目后直接修改 recipe.js / server.js 扩展业务。',
-          choices: ['做一个漏洞巡检平台', '做一个运维巡检平台'],
+            `当前项目是「${title}」（Node + Express + SQLite 多文件后端项目）。` +
+            '如果要调整其中的业务对象、采集方式或页面功能，直接说「把…改成…」即可按修改意见重新生成一个新版本。',
+          choices: ['把巡检对象改成服务器主机', '把扫描方式改成 SSH 连接服务器执行命令'],
         },
       };
       return;
     }
-    recipe = recipeById(override?.recipe) ?? fresh ?? recipe;
+    const baseRecipe = recipeById(override?.recipe) ?? fresh ?? recipe;
+    const note = (override?.requirement ?? prompt).trim();
+    modificationNote = note;
+    if (note && !/^做一个|^帮我做|^新建|^重新生成/.test(note)) {
+      recipe = { ...baseRecipe, changeNotes: [...(baseRecipe.changeNotes ?? []), note].slice(-8) };
+    } else {
+      recipe = baseRecipe;
+    }
   }
 
   const built = buildBackendProject(recipe);
 
   assertAlive(signal);
-  yield step(`检测到后端项目需求：${recipe.appTitle}（Node + Express + SQLite 多文件，非纯前端模板）`, LEAD);
+  if (modificationNote) {
+    yield step(`按修改意见调整后端方案：${modificationNote}`, LEAD);
+    await sleep(delay, signal);
+    assertAlive(signal);
+  }
+  yield step(
+    `检测到后端项目需求：${recipe.appTitle}（Node + Express + SQLite 多文件${recipe.remote ? '，支持 SSH 连接服务器执行采集命令' : ''}）`,
+    LEAD,
+  );
   await sleep(delay, signal);
   assertAlive(signal);
+  const taskHow = recipe.remote ? `${recipe.taskVerb}时 SSH 连接服务器执行采集命令，未配凭证自动降级模拟` : `${recipe.taskVerb}任务执行`;
   yield step(
-    `需求拆解：${recipe.itemPlural}（CRUD）+ ${recipe.taskLabel}（发起/${recipe.taskVerb}模拟执行）+ ${recipe.riskPlural}（等级与状态流转）`,
+    `需求拆解：${recipe.itemPlural}（CRUD）+ ${recipe.taskLabel}（发起/${taskHow}）+ ${recipe.riskPlural}（等级与状态流转）`,
     PM,
   );
   await sleep(delay, signal);

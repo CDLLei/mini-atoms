@@ -35,6 +35,8 @@ export interface BackendRiskRule {
   /** 指标类规则：命中条件为 metric 值 >= threshold */
   metric?: string;
   threshold?: number;
+  /** 主机基线检查项（SSH 实采时按检查结果命中） */
+  check?: 'rootLogin' | 'passwordAuth' | 'firewallOff' | 'exposedPorts' | 'outdatedKernel' | 'weakPerm';
 }
 
 export interface BackendSeedItem {
@@ -95,6 +97,10 @@ export interface BackendRecipe {
     risks: BackendSeedRisk[];
   };
   riskPool: BackendRiskRule[];
+  /** 是否支持 SSH 连接目标服务器执行采集命令（未配置凭证时自动降级为模拟执行） */
+  remote?: boolean;
+  /** 迭代修改时追加的需求变更记录 */
+  changeNotes?: string[];
 }
 
 export const RECIPE_OPS: BackendRecipe = {
@@ -178,91 +184,98 @@ export const RECIPE_OPS: BackendRecipe = {
   ],
 };
 
-const VULN_POOL: BackendRiskRule[] = [
-  { level: '严重', title: 'Log4Shell 远程代码执行', ref: 'CVE-2021-44228', detail: '资产 {item} 使用的 Log4j 组件存在 JNDI 注入，可被远程执行任意代码', suggestion: '升级 Log4j 至 2.17.1+，临时可移除 JndiLookup 类' },
-  { level: '严重', title: 'SQL 注入漏洞', ref: 'CWE-89', detail: '资产 {item} 的查询参数未做参数化处理，存在 SQL 注入风险', suggestion: '改用预编译参数化查询，增加输入白名单校验' },
-  { level: '严重', title: '越权访问（IDOR）', ref: 'CWE-639', detail: '资产 {item} 的对象接口缺少归属校验，可通过遍历 ID 读取他人数据', suggestion: '在服务端校验资源归属与当前登录身份' },
-  { level: '高危', title: '存储型 XSS 漏洞', ref: 'CWE-79', detail: '资产 {item} 的评论输入未做转义直接渲染，存在存储型 XSS', suggestion: '输出编码并对富文本做白名单过滤' },
-  { level: '高危', title: '未授权访问管理接口', ref: 'CWE-306', detail: '资产 {item} 的 /admin 路径缺少鉴权，可直接访问后台功能', suggestion: '接入统一认证网关并校验角色权限' },
-  { level: '高危', title: '弱口令风险', ref: 'CWE-521', detail: '资产 {item} 存在默认/弱口令账号，易被暴力破解', suggestion: '强制口令复杂度并开启登录失败锁定' },
-  { level: '高危', title: '组件版本过旧', ref: 'CWE-1104', detail: '资产 {item} 使用的中间件版本长期未更新，存在已知漏洞', suggestion: '制定升级计划，升级至官方维护版本' },
-  { level: '中危', title: '敏感信息泄露', ref: 'CWE-200', detail: '资产 {item} 的错误响应中返回堆栈与配置信息', suggestion: '生产环境关闭调试信息，统一错误页' },
-  { level: '中危', title: '不安全 CORS 配置', ref: 'CWE-942', detail: '资产 {item} 允许任意来源跨域携带凭证访问', suggestion: '收敛 Access-Control-Allow-Origin 至可信域名白名单' },
-  { level: '低危', title: '缺少安全响应头', ref: 'CWE-693', detail: '资产 {item} 未设置 CSP、X-Frame-Options 等安全响应头', suggestion: '在网关或应用层补充安全响应头' },
-  { level: '低危', title: 'Cookie 未设置安全属性', ref: 'CWE-614', detail: '资产 {item} 的会话 Cookie 未设置 Secure / HttpOnly 属性', suggestion: '为会话 Cookie 增加 Secure、HttpOnly、SameSite 属性' },
+const HOST_VULN_POOL: BackendRiskRule[] = [
+  { metric: 'cpu', threshold: 90, level: '严重', title: 'CPU 使用率过高', detail: '服务器 {item} 的 CPU 使用率达到 {value}%，超过严重阈值 90%', suggestion: '登录服务器执行 top -Hp 定位高负载进程，评估扩容或限流' },
+  { metric: 'disk', threshold: 90, level: '严重', title: '磁盘空间不足', detail: '服务器 {item} 的根分区使用率达到 {value}%，存在写满风险', suggestion: '执行 df -h / du -sh /* 排查大文件，清理日志或扩容磁盘' },
+  { metric: 'mem', threshold: 92, level: '严重', title: '内存趋于耗尽', detail: '服务器 {item} 的内存使用率达到 {value}%，接近耗尽', suggestion: '执行 free -m / ps aux --sort=-%mem 检查高内存进程，排查 OOM' },
+  { check: 'rootLogin', level: '严重', title: 'SSH 允许 root 直接登录', ref: 'CIS-5.2.8', detail: '服务器 {item} 的 sshd_config 中 PermitRootLogin 未禁用，攻击者可直接暴力破解 root 口令', suggestion: '将 /etc/ssh/sshd_config 中 PermitRootLogin 设为 no，改用普通账号 + sudo 提权' },
+  { check: 'passwordAuth', level: '高危', title: 'SSH 开启口令登录', ref: 'CIS-5.2.10', detail: '服务器 {item} 的 sshd_config 中 PasswordAuthentication 为 yes，存在口令爆破风险', suggestion: '关闭口令登录，改用 SSH 公钥认证并限制来源网段' },
+  { check: 'firewallOff', level: '高危', title: '主机防火墙未开启', detail: '服务器 {item} 的 firewalld / ufw 均未处于运行状态，暴露端口缺少访问控制', suggestion: '启用 firewalld 或 ufw，仅放行必要业务端口与运维网段' },
+  { check: 'exposedPorts', level: '高危', title: '高危端口对外暴露', detail: '服务器 {item} 对外监听了高风险端口：{value}', suggestion: '关闭非必要监听端口，数据库/缓存类端口仅绑定 127.0.0.1 或通过安全组限制来源' },
+  { check: 'outdatedKernel', level: '中危', title: '内核版本过旧', detail: '服务器 {item} 当前内核版本为 {value}，可能存在已公开的本地提权漏洞', suggestion: '评估业务窗口后升级内核至发行版官方维护版本，并安排重启' },
+  { check: 'weakPerm', level: '中危', title: '敏感文件权限过宽', detail: '服务器 {item} 的敏感文件权限不符合最小权限要求：{value}', suggestion: '执行 chmod 600 /etc/shadow、chmod 644 /etc/passwd 收敛权限' },
+  { metric: 'mem', threshold: 85, level: '警告', title: '内存使用率偏高', detail: '服务器 {item} 的内存使用率达到 {value}%，建议关注', suggestion: '检查进程内存占用与缓存策略，确认是否存在内存泄漏' },
+  { metric: 'disk', threshold: 80, level: '警告', title: '磁盘使用率偏高', detail: '服务器 {item} 的磁盘使用率达到 {value}%', suggestion: '清理临时文件与历史日志，配置 logrotate' },
+  { metric: 'cpu', threshold: 80, level: '警告', title: 'CPU 负载偏高', detail: '服务器 {item} 的 CPU 使用率达到 {value}%', suggestion: '观察负载趋势，定位热点进程' },
+  { metric: 'disk', threshold: 70, level: '提示', title: '磁盘水位上涨', detail: '服务器 {item} 的磁盘使用率达到 {value}%，水位持续上涨', suggestion: '安排日志轮转策略，清理过期归档' },
 ];
 
 export const RECIPE_VULN: BackendRecipe = {
   id: 'vuln',
-  slug: 'vuln-scan',
-  appTitle: '漏洞巡检平台',
-  tagline: '资产统一纳管 · 扫描任务调度 · 漏洞修复闭环',
-  itemLabel: '资产',
-  itemPlural: '资产管理',
-  itemIcon: '🛡',
-  taskVerb: '扫描',
+  slug: 'host-vuln-inspect',
+  appTitle: '服务器漏洞巡检平台',
+  tagline: '服务器主机纳管 · SSH 远程采集 · 漏洞与安全基线闭环',
+  itemLabel: '服务器',
+  itemPlural: '服务器资产',
+  itemIcon: '🖥',
+  taskVerb: '巡检',
+  remote: true,
   fields: [
-    { key: 'name', label: '资产名称', required: true, placeholder: '如 官网门户' },
-    { key: 'url', label: '访问地址', required: true, placeholder: '如 https://portal.example.com' },
-    { key: 'type', label: '资产类型', type: 'select', options: ['Web 应用', 'API 服务', '数据库', '中间件'] },
+    { key: 'name', label: '主机名', required: true, placeholder: '如 web-prod-01' },
+    { key: 'host', label: '服务器 IP / 主机名', required: true, placeholder: '如 10.0.1.11' },
     { key: 'env', label: '环境', type: 'select', options: ['生产', '预发', '测试'] },
+    { key: 'os', label: '操作系统', placeholder: '如 Ubuntu 22.04' },
+    { key: 'ssh_port', label: 'SSH 端口', placeholder: '默认 22' },
+    { key: 'ssh_user', label: 'SSH 账号', placeholder: '填写后任务将连接服务器执行采集命令' },
+    { key: 'ssh_password', label: 'SSH 密码', placeholder: '仅本地演示用，留空则模拟执行' },
     { key: 'owner', label: '负责人', placeholder: '如 李雷' },
   ],
   columns: [
-    { key: 'name', label: '资产名称' },
-    { key: 'url', label: '访问地址', kind: 'mono' },
-    { key: 'type', label: '类型' },
+    { key: 'name', label: '主机名' },
+    { key: 'host', label: '服务器 IP', kind: 'mono' },
     { key: 'env', label: '环境' },
-    { key: 'owner', label: '负责人' },
+    { key: 'cpu', label: 'CPU', kind: 'bar' },
+    { key: 'mem', label: '内存', kind: 'bar' },
+    { key: 'disk', label: '磁盘', kind: 'bar' },
+    { key: 'collect_mode', label: '采集方式', kind: 'badge' },
     { key: 'risk_score', label: '风险评分', kind: 'score' },
-    { key: 'last_scan', label: '最近扫描', kind: 'date' },
+    { key: 'last_check', label: '最近巡检', kind: 'date' },
   ],
-  defaults: { risk_score: 0, last_scan: '—' },
-  simulation: 'discover',
-  taskLabel: '扫描任务',
-  taskPlural: '扫描任务',
-  taskTypes: ['全量扫描', '定向扫描', '复扫'],
-  scopeLabel: '扫描范围',
-  riskLabel: '漏洞',
-  riskPlural: '漏洞中心',
+  defaults: { cpu: 0, mem: 0, disk: 0, collect_mode: '模拟', risk_score: 0, status: '在线', last_check: '—' },
+  simulation: 'metrics',
+  taskLabel: '巡检任务',
+  taskPlural: '巡检任务',
+  taskTypes: ['主机基线巡检', '全量漏洞巡检', '应急巡检', '复扫'],
+  scopeLabel: '巡检范围',
+  riskLabel: '漏洞 / 风险',
+  riskPlural: '漏洞与风险中心',
   riskLevels: ['严重', '高危', '中危', '低危'],
   highLevels: ['严重', '高危'],
   riskStatusFlow: { open: '待修复', doing: '修复中', done: '已修复', ignored: '已忽略' },
   riskActions: { start: '开始修复', finish: '标记已修复', ignore: '忽略', reopen: '重新打开' },
   levelWeights: { 严重: 25, 高危: 16, 中危: 8, 低危: 3 },
   kpis: [
-    { key: 'itemsTotal', label: '纳管资产', hint: '在管资产总数' },
-    { key: 'risksOpen', label: '待修复漏洞', hint: '未闭环漏洞' },
+    { key: 'itemsTotal', label: '纳管服务器', hint: '在管服务器总数' },
+    { key: 'risksOpen', label: '待修复风险', hint: '未闭环漏洞/基线风险' },
     { key: 'highRisk', label: '高危及以上', hint: '严重 + 高危' },
-    { key: 'tasksTotal', label: '累计扫描', hint: '扫描任务数' },
+    { key: 'tasksTotal', label: '累计巡检', hint: '巡检任务数' },
   ],
   seed: {
     items: [
-      { name: '官网门户', url: 'https://portal.example.com', type: 'Web 应用', env: '生产', owner: '李雷', risk_score: 41, last_scan: '2026-12-15 10:00:00' },
-      { name: '用户中心', url: 'https://uc.example.com', type: 'Web 应用', env: '生产', owner: '李雷', risk_score: 62, last_scan: '2026-12-15 10:00:00' },
-      { name: '订单 API', url: 'https://api.example.com/orders', type: 'API 服务', env: '生产', owner: '韩梅梅', risk_score: 78, last_scan: '2026-12-15 10:00:00' },
-      { name: '支付网关', url: 'https://pay.example.com', type: 'API 服务', env: '生产', owner: '韩梅梅', risk_score: 33, last_scan: '2026-12-15 10:00:00' },
-      { name: '管理后台', url: 'https://admin.example.com', type: 'Web 应用', env: '生产', owner: '王强', risk_score: 70, last_scan: '2026-12-15 10:00:00' },
-      { name: '对象存储', url: 'https://oss.example.com', type: '中间件', env: '生产', owner: '王强', risk_score: 12, last_scan: '2026-12-14 20:00:00' },
-      { name: '订单库', url: 'mysql://10.0.1.31:3306/orders', type: '数据库', env: '生产', owner: '韩梅梅', risk_score: 25, last_scan: '2026-12-14 20:00:00' },
-      { name: '会话缓存', url: 'redis://10.0.1.41:6379', type: '中间件', env: '生产', owner: '王强', risk_score: 8, last_scan: '2026-12-14 20:00:00' },
-      { name: '测试站点', url: 'https://test.example.com', type: 'Web 应用', env: '测试', owner: '李雷', risk_score: 18, last_scan: '2026-12-14 14:00:00' },
-      { name: '预发环境', url: 'https://stg.example.com', type: 'Web 应用', env: '预发', owner: '李雷', risk_score: 21, last_scan: '2026-12-14 11:00:00' },
+      { name: 'web-prod-01', host: '10.0.1.11', env: '生产', os: 'Ubuntu 22.04', ssh_port: 22, ssh_user: '', owner: '李雷', cpu: 42, mem: 63, disk: 58, collect_mode: '模拟', risk_score: 41, status: '在线', last_check: '2026-12-15 10:00:00' },
+      { name: 'web-prod-02', host: '10.0.1.12', env: '生产', os: 'Ubuntu 22.04', ssh_port: 22, ssh_user: '', owner: '李雷', cpu: 38, mem: 57, disk: 61, collect_mode: '模拟', risk_score: 25, status: '在线', last_check: '2026-12-15 10:00:00' },
+      { name: 'api-prod-01', host: '10.0.1.21', env: '生产', os: 'CentOS 7.9', ssh_port: 22, ssh_user: '', owner: '韩梅梅', cpu: 91, mem: 74, disk: 52, collect_mode: '模拟', risk_score: 78, status: '告警', last_check: '2026-12-15 10:00:00' },
+      { name: 'db-prod-01', host: '10.0.1.31', env: '生产', os: 'Rocky Linux 9', ssh_port: 22, ssh_user: '', owner: '韩梅梅', cpu: 55, mem: 88, disk: 93, collect_mode: '模拟', risk_score: 62, status: '告警', last_check: '2026-12-15 10:00:00' },
+      { name: 'cache-prod-01', host: '10.0.1.41', env: '生产', os: 'Ubuntu 22.04', ssh_port: 22, ssh_user: '', owner: '王强', cpu: 27, mem: 71, disk: 44, collect_mode: '模拟', risk_score: 16, status: '在线', last_check: '2026-12-15 10:00:00' },
+      { name: 'log-prod-01', host: '10.0.1.61', env: '生产', os: 'CentOS 7.9', ssh_port: 22, ssh_user: '', owner: '王强', cpu: 64, mem: 77, disk: 84, collect_mode: '模拟', risk_score: 24, status: '在线', last_check: '2026-12-15 10:00:00' },
+      { name: 'web-stg-01', host: '10.0.2.11', env: '预发', os: 'Ubuntu 20.04', ssh_port: 22, ssh_user: '', owner: '李雷', cpu: 19, mem: 41, disk: 39, collect_mode: '模拟', risk_score: 8, status: '在线', last_check: '2026-12-15 10:00:00' },
+      { name: 'api-test-01', host: '10.0.3.21', env: '测试', os: 'Ubuntu 20.04', ssh_port: 22, ssh_user: '', owner: '韩梅梅', cpu: 12, mem: 33, disk: 47, collect_mode: '模拟', risk_score: 3, status: '在线', last_check: '2026-12-15 10:00:00' },
+      { name: 'legacy-test-02', host: '10.0.3.22', env: '测试', os: 'CentOS 7.6', ssh_port: 22, ssh_user: '', owner: '李雷', cpu: 0, mem: 0, disk: 0, collect_mode: '模拟', risk_score: 0, status: '离线', last_check: '2026-12-14 18:00:00' },
     ],
     tasks: [
-      { name: '每日全量扫描', type: '全量扫描', scope: 'all', status: '已完成', progress: 100, found: 4, created_at: '2026-12-15 10:00:00', finished_at: '2026-12-15 10:03:20' },
-      { name: '订单 API 定向扫描', type: '定向扫描', scope: '3', status: '已完成', progress: 100, found: 2, created_at: '2026-12-14 16:00:00', finished_at: '2026-12-14 16:01:10' },
+      { name: '生产主机基线巡检', type: '主机基线巡检', scope: 'all', status: '已完成', progress: 100, found: 3, created_at: '2026-12-15 10:00:00', finished_at: '2026-12-15 10:03:20' },
+      { name: 'api-prod-01 应急巡检', type: '应急巡检', scope: '3', status: '已完成', progress: 100, found: 2, created_at: '2026-12-14 16:00:00', finished_at: '2026-12-14 16:01:10' },
       { name: '漏洞修复复扫', type: '复扫', scope: 'all', status: '已完成', progress: 100, found: 1, created_at: '2026-12-14 09:30:00', finished_at: '2026-12-14 09:32:45' },
     ],
     risks: [
-      { item_name: '用户中心', level: '严重', title: 'SQL 注入漏洞', ref: 'CWE-89', detail: '资产 {item} 的查询参数未做参数化处理，存在 SQL 注入风险', suggestion: '改用预编译参数化查询，增加输入白名单校验', status: '待修复', created_at: '2026-12-15 10:03:00' },
-      { item_name: '订单 API', level: '严重', title: '越权访问（IDOR）', ref: 'CWE-639', detail: '资产 {item} 的对象接口缺少归属校验，可通过遍历 ID 读取他人数据', suggestion: '在服务端校验资源归属与当前登录身份', status: '修复中', created_at: '2026-12-15 10:03:00' },
-      { item_name: '管理后台', level: '高危', title: '未授权访问管理接口', ref: 'CWE-306', detail: '资产 {item} 的 /admin 路径缺少鉴权，可直接访问后台功能', suggestion: '接入统一认证网关并校验角色权限', status: '待修复', created_at: '2026-12-15 10:03:00' },
-      { item_name: '官网门户', level: '高危', title: '存储型 XSS 漏洞', ref: 'CWE-79', detail: '资产 {item} 的评论输入未做转义直接渲染，存在存储型 XSS', suggestion: '输出编码并对富文本做白名单过滤', status: '待修复', created_at: '2026-12-15 10:03:00' },
-      { item_name: '支付网关', level: '中危', title: '不安全 CORS 配置', ref: 'CWE-942', detail: '资产 {item} 允许任意来源跨域携带凭证访问', suggestion: '收敛 Access-Control-Allow-Origin 至可信域名白名单', status: '待修复', created_at: '2026-12-14 20:00:00' },
-      { item_name: '测试站点', level: '中危', title: '敏感信息泄露', ref: 'CWE-200', detail: '资产 {item} 的错误响应中返回堆栈与配置信息', suggestion: '生产环境关闭调试信息，统一错误页', status: '已修复', created_at: '2026-12-14 14:00:00' },
-      { item_name: '会话缓存', level: '低危', title: '缺少安全响应头', ref: 'CWE-693', detail: '资产 {item} 未设置 CSP、X-Frame-Options 等安全响应头', suggestion: '在网关或应用层补充安全响应头', status: '已忽略', created_at: '2026-12-14 09:32:00' },
+      { item_name: 'web-prod-01', level: '严重', title: 'SSH 允许 root 直接登录', ref: 'CIS-5.2.8', detail: '服务器 web-prod-01 的 sshd_config 中 PermitRootLogin 未禁用，攻击者可直接暴力破解 root 口令', suggestion: '将 /etc/ssh/sshd_config 中 PermitRootLogin 设为 no，改用普通账号 + sudo 提权', status: '待修复', created_at: '2026-12-15 10:03:00' },
+      { item_name: 'api-prod-01', level: '严重', title: 'CPU 使用率过高', detail: '服务器 api-prod-01 的 CPU 使用率达到 91%，超过严重阈值 90%', suggestion: '登录服务器执行 top -Hp 定位高负载进程，评估扩容或限流', status: '修复中', created_at: '2026-12-15 10:03:00' },
+      { item_name: 'api-prod-01', level: '高危', title: '高危端口对外暴露', detail: '服务器 api-prod-01 对外监听了高风险端口：6379, 3306', suggestion: '关闭非必要监听端口，数据库/缓存类端口仅绑定 127.0.0.1 或通过安全组限制来源', status: '待修复', created_at: '2026-12-15 10:03:00' },
+      { item_name: 'db-prod-01', level: '高危', title: '主机防火墙未开启', detail: '服务器 db-prod-01 的 firewalld / ufw 均未处于运行状态，暴露端口缺少访问控制', suggestion: '启用 firewalld 或 ufw，仅放行必要业务端口与运维网段', status: '待修复', created_at: '2026-12-14 16:00:00' },
+      { item_name: 'log-prod-01', level: '中危', title: '内核版本过旧', detail: '服务器 log-prod-01 当前内核版本为 3.10.0-1160.el7.x86_64，可能存在已公开的本地提权漏洞', suggestion: '评估业务窗口后升级内核至发行版官方维护版本，并安排重启', status: '已修复', created_at: '2026-12-14 09:32:00' },
     ],
   },
-  riskPool: VULN_POOL,
+  riskPool: HOST_VULN_POOL,
 };
+
+

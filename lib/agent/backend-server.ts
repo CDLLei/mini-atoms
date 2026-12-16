@@ -16,9 +16,10 @@ export function buildPackageJson(recipe: BackendRecipe): string {
         engines: {
           node: '>=22.5.0',
         },
-        dependencies: {
-          express: '^4.19.2',
-        },
+        dependencies: Object.assign(
+          { express: '^4.19.2' },
+          recipe.remote ? { ssh2: '^1.15.0' } : {},
+        ),
       },
       null,
       2,
@@ -274,6 +275,8 @@ export function buildServerJs(): string {
   return `// 后端服务：Express 4 + SQLite（node:sqlite），默认监听 4000 端口
 const path = require('node:path');
 const express = require('express');
+let SshClient = null;
+try { SshClient = require('ssh2').Client; } catch (e) { SshClient = null; }
 const store = require('./db.js');
 const RECIPE = store.RECIPE;
 
@@ -356,19 +359,42 @@ function simulateMetrics(item, taskId) {
     last_check: store.now(),
   });
   if (!store.getItem(item.id)) return 0;
+  if (RECIPE.remote) next.collect_mode = '模拟';
   store.updateItem(item.id, item.name, next);
-  if (!top) return 0;
-  store.insertRisk({
-    item_id: item.id,
-    item_name: item.name,
-    level: top.rule.level,
-    title: top.rule.title,
-    ref: top.rule.ref || '',
-    detail: fill(top.rule.detail, item.name, top.value),
-    suggestion: top.rule.suggestion,
-    status: RECIPE.riskStatusFlow.open,
-  });
-  return 1;
+  let added = 0;
+  if (top) {
+    store.insertRisk({
+      item_id: item.id,
+      item_name: item.name,
+      level: top.rule.level,
+      title: top.rule.title,
+      ref: top.rule.ref || '',
+      detail: fill(top.rule.detail, item.name, top.value),
+      suggestion: top.rule.suggestion,
+      status: RECIPE.riskStatusFlow.open,
+    });
+    added += 1;
+  }
+  if (RECIPE.remote) {
+    const checks = RECIPE.riskPool.filter(function (r) { return r.check; });
+    if (checks.length) {
+      const rule = checks[seed % checks.length];
+      if (!store.hasRisk(item.id, rule.title)) {
+        store.insertRisk({
+          item_id: item.id,
+          item_name: item.name,
+          level: rule.level,
+          title: rule.title,
+          ref: rule.ref || '',
+          detail: fill(rule.detail, item.name, '模拟结果（未配置 SSH 凭证）'),
+          suggestion: rule.suggestion,
+          status: RECIPE.riskStatusFlow.open,
+        });
+        added += 1;
+      }
+    }
+  }
+  return added;
 }
 
 function simulateDiscover(item, taskId) {
@@ -454,7 +480,164 @@ function forceOneRisk(taskId, items) {
   return 1;
 }
 
-function startTask(taskId) {
+// ---------- SSH 实采：连接目标服务器执行只读巡检命令，未配凭证或失败时降级为模拟 ----------
+function probeHost(item) {
+  return new Promise(function (resolve) {
+    if (!RECIPE.remote) return resolve({ ok: false, error: '当前模板不支持远程采集' });
+    if (!SshClient) return resolve({ ok: false, error: '未安装 ssh2 依赖（npm install 后可用）' });
+    const host = item.host || item.ip;
+    const user = item.ssh_user;
+    if (!host || !user) return resolve({ ok: false, error: '未配置 SSH 账号' });
+    const conn = new SshClient();
+    let done = false;
+    function finish(r) {
+      if (done) return;
+      done = true;
+      try { conn.end(); } catch (e) {}
+      resolve(r);
+    }
+    conn.on('ready', function () {
+      const script = [
+        'echo @@LOAD@@; cat /proc/loadavg; nproc 2>/dev/null || echo 1',
+        'echo @@MEM@@; free -m 2>/dev/null | awk "/^Mem:/{print \\$2, \\$7}"',
+        'echo @@DISK@@; df -P / 2>/dev/null | awk "NR==2{gsub(/%/,\\"\\",\\$5); print \\$5}"',
+        'echo @@OS@@; grep -E "^(PRETTY_NAME|VERSION_ID)=" /etc/os-release 2>/dev/null',
+        'echo @@KERNEL@@; uname -r',
+        'echo @@SSH@@; grep -Ei "^[[:space:]]*(PermitRootLogin|PasswordAuthentication)" /etc/ssh/sshd_config 2>/dev/null',
+        'echo @@FW@@; (systemctl is-active firewalld 2>/dev/null; systemctl is-active ufw 2>/dev/null; true)',
+        'echo @@PORTS@@; (ss -lnt 2>/dev/null || netstat -lnt 2>/dev/null)',
+        'echo @@PERM@@; stat -c "%a %n" /etc/shadow /etc/passwd 2>/dev/null'
+      ].join('; ');
+      conn.exec(script, function (err, stream) {
+        if (err) return finish({ ok: false, error: String(err.message || err) });
+        let out = '';
+        stream.on('data', function (d) { out += d.toString(); });
+        stream.stderr.on('data', function () {});
+        stream.on('close', function () { finish({ ok: true, raw: out }); });
+      });
+    });
+    conn.on('error', function (e) { finish({ ok: false, error: String(e.message || e) }); });
+    try {
+      conn.connect({
+        host: host,
+        port: Number(item.ssh_port) || 22,
+        username: user,
+        password: item.ssh_password || undefined,
+        readyTimeout: 8000,
+      });
+    } catch (e) {
+      finish({ ok: false, error: String(e.message || e) });
+    }
+  });
+}
+
+function parseProbe(raw) {
+  const sec = {};
+  const parts = String(raw || '').split(/@@([A-Z]+)@@/);
+  for (let i = 1; i + 1 < parts.length; i += 2) sec[parts[i]] = parts[i + 1] || '';
+  const out = { metrics: {}, findings: [] };
+  const load = String(sec.LOAD || '').trim().split(/\\s+/);
+  const load1 = Number(load[0]) || 0;
+  const cores = Number(load[1]) || 1;
+  out.metrics.cpu = clamp(Math.round((load1 / Math.max(1, cores)) * 100), 0, 100);
+  const memNums = String(sec.MEM || '').trim().split(/\\s+/).map(Number);
+  if (memNums.length >= 2 && memNums[0] > 0) {
+    out.metrics.mem = clamp(Math.round(((memNums[0] - memNums[1]) / memNums[0]) * 100), 0, 100);
+  }
+  const diskNum = Number(String(sec.DISK || '').trim().split(/\\s+/).pop());
+  if (!isNaN(diskNum)) out.metrics.disk = clamp(diskNum, 0, 100);
+  const sshCfg = String(sec.SSH || '');
+  if (/(^|\\n)\\s*PermitRootLogin\\s+yes/i.test(sshCfg)) out.findings.push({ check: 'rootLogin', value: 'PermitRootLogin yes' });
+  if (/(^|\\n)\\s*PasswordAuthentication\\s+yes/i.test(sshCfg)) out.findings.push({ check: 'passwordAuth', value: 'PasswordAuthentication yes' });
+  const fw = String(sec.FW || '').toLowerCase();
+  const fwActive = fw.split(/\\s+/).some(function (x) { return x === 'active'; });
+  if (!fwActive) out.findings.push({ check: 'firewallOff', value: 'firewalld/ufw 未运行' });
+  const riskyPorts = [21, 23, 2375, 3306, 3389, 5432, 6379, 9200, 11211, 27017];
+  const exposed = [];
+  String(sec.PORTS || '').split(/\\n/).forEach(function (line, idx) {
+    if (idx === 0 || !line.trim()) return;
+    const cols = line.trim().split(/\\s+/);
+    const local = cols[3] || '';
+    if (!local || local.indexOf('127.') === 0 || local.indexOf('::1') === 0 || local.indexOf('[::1]') === 0) return;
+    const port = Number(local.split(':').pop());
+    if (riskyPorts.indexOf(port) >= 0 && exposed.indexOf(port) < 0) exposed.push(port);
+  });
+  if (exposed.length) out.findings.push({ check: 'exposedPorts', value: exposed.join(', ') });
+  const kernel = String(sec.KERNEL || '').trim();
+  const km = kernel.match(/^(\\d+)\\.(\\d+)/);
+  if (km && (Number(km[1]) < 5 || (Number(km[1]) === 5 && Number(km[2]) < 4))) {
+    out.findings.push({ check: 'outdatedKernel', value: kernel });
+  }
+  const permBad = [];
+  String(sec.PERM || '').split(/\\n/).forEach(function (line) {
+    const parts2 = line.trim().split(/\\s+/);
+    if (parts2.length < 2) return;
+    const mode = parts2[0];
+    const file = parts2[1];
+    if (file === '/etc/shadow' && ['600', '640', '400', '000'].indexOf(mode) < 0) permBad.push('/etc/shadow=' + mode);
+    if (file === '/etc/passwd' && ['644', '600', '640'].indexOf(mode) < 0) permBad.push('/etc/passwd=' + mode);
+  });
+  if (permBad.length) out.findings.push({ check: 'weakPerm', value: permBad.join(', ') });
+  return out;
+}
+
+function ruleByCheck(check) {
+  return RECIPE.riskPool.find(function (r) { return r.check === check; }) || null;
+}
+
+function applyProbeResult(item, probe, taskId) {
+  const parsed = parseProbe(probe.raw);
+  const prev = store.getItem(item.id);
+  if (!prev) return 0;
+  const next = Object.assign({}, prev);
+  ['cpu', 'mem', 'disk'].forEach(function (m) {
+    if (typeof parsed.metrics[m] === 'number') next[m] = parsed.metrics[m];
+  });
+  next.collect_mode = 'SSH 实采';
+  next.last_check = store.now();
+  next.status = parsed.findings.length ? '告警' : '在线';
+  store.updateItem(item.id, item.name, next);
+  let added = 0;
+  let score = Number(prev.risk_score) || 0;
+  parsed.findings.forEach(function (f) {
+    const rule = ruleByCheck(f.check);
+    if (!rule || store.hasRisk(item.id, rule.title)) return;
+    store.insertRisk({
+      item_id: item.id,
+      item_name: item.name,
+      level: rule.level,
+      title: rule.title,
+      ref: rule.ref || '',
+      detail: fill(rule.detail, item.name, f.value),
+      suggestion: rule.suggestion,
+      status: RECIPE.riskStatusFlow.open,
+    });
+    score = Math.min(100, score + Number(RECIPE.levelWeights[rule.level] || 0));
+    added += 1;
+  });
+  ['cpu', 'mem', 'disk'].forEach(function (m) {
+    const v = next[m];
+    const rule = hitMetricRule(m, v);
+    if (!rule || store.hasRisk(item.id, rule.title)) return;
+    store.insertRisk({
+      item_id: item.id,
+      item_name: item.name,
+      level: rule.level,
+      title: rule.title,
+      ref: rule.ref || '',
+      detail: fill(rule.detail, item.name, v),
+      suggestion: rule.suggestion,
+      status: RECIPE.riskStatusFlow.open,
+    });
+    score = Math.min(100, score + Number(RECIPE.levelWeights[rule.level] || 0));
+    added += 1;
+  });
+  next.risk_score = score;
+  store.updateItem(item.id, item.name, next);
+  return added;
+}
+
+async function startTask(taskId) {
   const task = store.getTask(taskId);
   if (!task) return;
   store.updateTask(taskId, { status: '执行中', progress: 5 });
@@ -465,28 +648,30 @@ function startTask(taskId) {
     const one = store.getItem(Number(task.scope));
     items = one ? [one] : [];
   }
-  const steps = [22, 45, 68, 86];
-  const half = Math.ceil(items.length / 2);
-  let idx = 0;
   let found = 0;
-  let processedSecond = false;
-  const timer = setInterval(function () {
-    if (idx === 1) {
-      for (let i = 0; i < half; i++) found += simulateOne(items[i], taskId);
-    }
-    if (idx >= steps.length) {
-      if (!processedSecond) {
-        processedSecond = true;
-        for (let i = half; i < items.length; i++) found += simulateOne(items[i], taskId);
+  for (let i = 0; i < items.length; i++) {
+    const cur = store.getItem(items[i].id) || items[i];
+    let added = 0;
+    let viaSsh = false;
+    if (RECIPE.remote) {
+      const probe = await probeHost(cur);
+      if (probe.ok) {
+        added = applyProbeResult(cur, probe, taskId);
+        viaSsh = true;
+      } else {
+        console.log('[ssh] ' + cur.name + ' 未走实采（' + probe.error + '），降级为模拟采集');
       }
-      if (found === 0) found += forceOneRisk(taskId, items);
-      clearInterval(timer);
-      store.updateTask(taskId, { status: '已完成', progress: 100, found: found, finished_at: store.now() });
-      return;
     }
-    store.updateTask(taskId, { progress: steps[idx], found: found });
-    idx += 1;
-  }, 500);
+    if (!viaSsh) added = simulateOne(cur, taskId);
+    found += added;
+    store.updateTask(taskId, {
+      progress: Math.min(95, 5 + Math.round(((i + 1) / Math.max(1, items.length)) * 90)),
+      found: found,
+    });
+    await new Promise(function (r) { setTimeout(r, 250); });
+  }
+  if (found === 0) found += forceOneRisk(taskId, items);
+  store.updateTask(taskId, { status: '已完成', progress: 100, found: found, finished_at: store.now() });
 }
 
 // ---------- 路由 ----------
@@ -618,10 +803,10 @@ export function buildBackendReadme(recipe: BackendRecipe): string {
   lines.push('');
   lines.push('## 文件结构');
   lines.push('');
-  lines.push('- `server.js` — Express 服务入口，提供 REST API 与任务模拟执行引擎');
+  lines.push(`- \`server.js\` — Express 服务入口，提供 REST API 与${recipe.remote ? ' SSH 远程采集（已配置 SSH 账号/密码的服务器）' : '任务执行'}引擎`);
   lines.push('- `db.js` — SQLite 建表、种子数据与数据访问函数');
   lines.push('- `recipe.js` — 业务配置：字段、指标/漏洞规则、任务类型、种子数据（可直接改这里定制）');
-  lines.push('- `package.json` — 依赖与启动脚本（唯一依赖 `express`）');
+  lines.push(`- \`package.json\` — 依赖与启动脚本（依赖 \`express\`${recipe.remote ? ' 与 `ssh2`' : ''}）`);
   lines.push('- `index.html` / `styles.css` / `app.js` — 前端页面（调用同源 `/api/*` 接口）');
   lines.push('');
   lines.push('## 运行方式');
@@ -651,7 +836,18 @@ export function buildBackendReadme(recipe: BackendRecipe): string {
   lines.push('## 说明');
   lines.push('');
   lines.push('- 首次启动时若数据库为空，会自动写入 `recipe.js` 里的种子数据；删除 `data/` 目录可重置。');
-  lines.push(`- 发起${recipe.taskLabel}后，服务端按固定步进模拟执行（约 3 秒完成），结果会真实写入 SQLite 并生成${recipe.riskLabel}记录；这是演示用的模拟引擎，不含真实 SSH 采集或漏洞扫描能力。`);
+  if (recipe.remote) {
+    lines.push(`- 发起${recipe.taskLabel}时，对已填写 SSH 账号/密码的${recipe.itemLabel}，服务端会用 ssh2 连接目标主机执行只读采集命令（loadavg / free / df / sshd_config / 防火墙状态 / 监听端口 / 内核版本 / 敏感文件权限），据实生成${recipe.riskLabel}记录并标记「SSH 实采」。`);
+    lines.push(`- 未填写 SSH 凭证或连接失败的${recipe.itemLabel}会自动降级为模拟采集（标记「模拟」），不会中断任务；演示用途请勿在正式环境明文保存生产密码。`);
+  } else {
+    lines.push(`- 发起${recipe.taskLabel}后，服务端按固定步进模拟执行（约 3 秒完成），结果会真实写入 SQLite 并生成${recipe.riskLabel}记录；这是演示用的模拟引擎，不含真实远程采集能力。`);
+  }
+  if (recipe.changeNotes && recipe.changeNotes.length) {
+    lines.push('');
+    lines.push('## 需求变更记录');
+    lines.push('');
+    recipe.changeNotes.forEach((n, i) => lines.push(`${i + 1}. ${n}`));
+  }
   lines.push('- 在线预览页为离线演示模式（前端内置同一套种子数据与交互模拟）；导出后在本地启动即连接真实后端。');
   lines.push('');
   return lines.join('\n');

@@ -627,7 +627,7 @@ export async function* generateLlm(opts: GenerateLlmOptions): AsyncGenerator<Moc
         }
       } else {
         // 泛泛的「帮我做个网站」：先给方向选项；其余交给 AI 按实际输入判断类型并发散澄清
-        if (!ruleMatched && !freeBuild && isVagueBroad(input) && route?.action !== 'build') {
+        if (!ruleMatched && !freeBuild && isVagueBroad(input)) {
           yield* relayClarify(opts, step);
           return;
         }
