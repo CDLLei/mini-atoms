@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { buildStorageKey, generate, getProviderName, isContinueOption, normalizeAttachment, normalizeFlow, selfCheck } from '@/lib/agent';
+import { buildStorageKey, classifyChat, classifyQuestion, generate, getProviderName, isContinueOption, normalizeAttachment, normalizeFlow, selfCheck } from '@/lib/agent';
 import { addMessage, addVersion, getProject } from '@/lib/store';
 import type { VersionMeta } from '@/lib/store';
 import { encodeSSE, SSE_HEADERS } from '@/lib/sse';
@@ -43,13 +43,19 @@ export async function POST(request: Request) {
   // 没有澄清流程状态时只发来「继续 / 好的」：回退到本项目最近一条实质需求，避免被当成无上下文问答
   let effectivePrompt = prompt;
   if (!reqFlow && isContinueOption(prompt)) {
-    const prev = [...detail.messages]
-      .reverse()
-      .find((m) => m.role === 'user' && m.content.trim() && !isContinueOption(m.content));
-    if (prev?.content.trim()) effectivePrompt = prev.content.trim();
-    else if (detail.project.title.trim() && !isContinueOption(detail.project.title)) {
-      effectivePrompt = detail.project.title.trim();
-    }
+    const PROGRESS_CHECK_RE = /^.{0,10}(了吗|了没|好了没|好没好|完了没)[?？]?$/;
+    const isSubstantive = (s: string) => {
+      const t = s.trim();
+      if (t.length < 3) return false;
+      if (isContinueOption(t) || PROGRESS_CHECK_RE.test(t)) return false;
+      if (classifyChat(t) || classifyQuestion(t)) return false;
+      return true;
+    };
+    const hist = detail.messages.filter((m) => m.role === 'user' && isSubstantive(m.content));
+    const prev = hist[hist.length - 1]?.content.trim();
+    const title = detail.project.title.trim();
+    if (prev) effectivePrompt = prev;
+    else if (title && isSubstantive(title)) effectivePrompt = title;
   }
 
   const provider = getProviderName();
