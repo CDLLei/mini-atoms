@@ -63,10 +63,11 @@ export async function POST(request: Request) {
   const current =
     detail.versions.find((v) => v.id === detail.project.currentVersionId) ??
     detail.versions[detail.versions.length - 1];
-  const curKind = (current?.meta?.kind ?? '') as TemplateKind | 'custom';
+  const curKind = (current?.meta?.kind ?? '') as TemplateKind | 'custom' | 'backend';
   const isCustom = curKind === 'custom';
+  const isBackend = curKind === 'backend';
   const existing =
-    current && !body.flow && (curKind in FEATURES || (isCustom && provider === 'llm'))
+    current && !body.flow && (curKind in FEATURES || (isCustom && provider === 'llm') || isBackend)
       ? {
           kind: curKind,
           index: current.index,
@@ -75,6 +76,7 @@ export async function POST(request: Request) {
           features: current.meta?.features,
           addons: current.meta?.addons,
           ...(isCustom ? { code: current.code } : {}),
+          ...(isBackend && current.meta?.recipe ? { recipe: current.meta.recipe } : {}),
         }
       : undefined;
   const encoder = new TextEncoder();
@@ -133,6 +135,7 @@ export async function POST(request: Request) {
             ...(ev.data.meta?.scene ? { scene: ev.data.meta.scene } : {}),
             ...(ev.data.meta?.features?.length ? { features: ev.data.meta.features } : {}),
             ...(ev.data.meta?.addons?.length ? { addons: ev.data.meta.addons } : {}),
+            ...(ev.data.meta?.recipe ? { recipe: ev.data.meta.recipe } : {}),
           };
           const saved = await addVersion(projectId, {
             code: ev.data.code,
@@ -140,12 +143,15 @@ export async function POST(request: Request) {
             engine: provider,
             ok: finalCheck.ok,
             meta,
-            files: splitProject(ev.data.code, {
-              title: ev.data.title,
-              projectId,
-              kind: ev.data.kind,
-              storageKey: buildStorageKey(projectId, ev.data.kind),
-            }),
+            // 后端项目由生成器直接给出完整多文件；其他项目仍从单文件 HTML 保语义拆分
+            files: ev.data.files?.length
+              ? ev.data.files
+              : splitProject(ev.data.code, {
+                  title: ev.data.title,
+                  projectId,
+                  kind: ev.data.kind,
+                  storageKey: buildStorageKey(projectId, ev.data.kind),
+                }),
           });
           if (!saved) throw new Error('项目不存在，版本写入失败');
           await addMessage(

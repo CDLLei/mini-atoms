@@ -4,18 +4,21 @@ import type { Attachment } from './attachment.ts';
 import type { FlowState } from './refine.ts';
 import { generateLlm } from './llm.ts';
 import type { TemplateKind } from './intent.ts';
+import { generateBackend, shouldUseBackend } from './backend.ts';
 
 export type AgentEvent = MockEvent;
 export type AgentProvider = 'mock' | 'llm';
 
 /** 已有版本上下文：用于多轮迭代（基于当前版本的功能规格增量修改） */
 export interface ExistingApp {
-  kind: TemplateKind | 'custom';
+  kind: TemplateKind | 'custom' | 'backend';
   index?: number;
   title?: string;
   scene?: string;
   features?: string[];
   addons?: string[];
+  /** 后端项目模板标识（ops / vuln） */
+  recipe?: string;
   /** 自由创作版本的上一版代码（仅 llm provider 迭代使用） */
   code?: string;
 }
@@ -41,7 +44,12 @@ export function getProviderName(): AgentProvider {
 
 // 配了 LLM_API_KEY + LLM_BASE_URL 走真实模型（可再给 LLM_MODEL），否则走内置 mock
 export function generate(opts: GenerateOptions): AsyncGenerator<AgentEvent, void, unknown> {
-  return getProviderName() === 'llm' ? generateLlm(opts) : generateMock(opts as Parameters<typeof generateMock>[0]);
+  // 运维巡检 / 漏洞巡检类需求优先交给后端生成器（产出可导出运行的 Express + SQLite 项目）
+  const backendRecipe = shouldUseBackend(opts);
+  if (backendRecipe) return generateBackend(opts, backendRecipe);
+  return getProviderName() === 'llm'
+    ? generateLlm(opts as Parameters<typeof generateLlm>[0])
+    : generateMock(opts as Parameters<typeof generateMock>[0]);
 }
 
 export { analyzeIntent, truncatePrompt, TEMPLATE_LIST, MAX_PROMPT } from './intent.ts';

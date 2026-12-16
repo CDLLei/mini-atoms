@@ -55,7 +55,14 @@ export type MockEvent =
         title: string;
         chars: number;
         selfCheck: SelfCheckResult;
-        meta?: { scene?: string; features?: string[]; addons?: string[] };
+        meta?: {
+          scene?: string;
+          features?: string[];
+          addons?: string[];
+          recipe?: string;
+        };
+        /** 后端项目由生成器直接给出多文件（前端 + Express + SQLite），不经过 HTML 拆分 */
+        files?: import('../project-files.ts').ProjectFile[];
       };
     }
   | { event: 'error'; data: { stage: string; message: string; retryable: boolean } };

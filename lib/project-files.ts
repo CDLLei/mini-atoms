@@ -3,7 +3,7 @@
  * 纯 TS 实现（浏览器与服务端通用）：不依赖任何第三方库。
  */
 
-export type FileLanguage = 'html' | 'css' | 'js' | 'markdown';
+export type FileLanguage = 'html' | 'css' | 'js' | 'json' | 'markdown';
 
 export interface ProjectFile {
   path: string;

@@ -17,6 +17,8 @@ export interface VersionMeta {
   scene?: string;
   features?: string[];
   addons?: string[];
+  /** 后端项目模板标识（ops / vuln），前端据此显示对应业务界面 */
+  recipe?: string;
 }
 
 export interface Version {
